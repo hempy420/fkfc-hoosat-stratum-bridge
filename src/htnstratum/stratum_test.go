@@ -88,6 +88,9 @@ func TestPoolHzCalculation(t *testing.T) {
 
 // snooper. Inspect coms between miner and pool
 func TestBridge(t *testing.T) {
+	if os.Getenv("HTN_BRIDGE_SNOOP") == "" {
+		t.Skip("manual snooping tool; set HTN_BRIDGE_SNOOP=1 to run")
+	}
 	serverConn, err := net.Dial("tcp", "pool.us.woolypooly.com:3112")
 	if err != nil {
 		t.Fatal(err)

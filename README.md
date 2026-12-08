@@ -1,3 +1,57 @@
+# FKFC Hoosat Stratum Bridge
+
+A fork of the official [Hoosat stratum bridge](https://github.com/HoosatNetwork/htn-stratum-bridge) with hashrate figures you can trust, automatic tuning, backup nodes and a text interface.
+
+[![Discord](https://img.shields.io/badge/Discord-Join%20us-5865F2?logo=discord&logoColor=white)](https://discord.gg/ShtDCPuHDX)
+
+Questions, help and news: join the [FKFC Discord](https://discord.gg/ShtDCPuHDX).
+
+**Last updated:** 2026-12-08 23:15 NZDT (v0.1.0)
+
+> v0.1.0 is the first release. Run it beside your current bridge on another port before you switch your rigs over.
+
+## What you get
+
+**Hashrate that matches your miner**
+- 5 minute, 1 hour and 24 hour hashrate for every worker, correct from the first minutes after a rig connects.
+- Stale shares shown separately, with a percentage.
+- Fewer lost shares and dropped connections on busy rigs.
+- Blocks are counted only when a block is really found.
+
+**Auto-tune**
+- The bridge picks the right share difficulty for every miner, from a CPU miner to a full rig. Nothing to set.
+
+**Backup nodes**
+- List spare nodes like backup pools in a miner. If the main node stops or falls out of sync the bridge moves to the next one, and moves back when the main node is healthy again.
+
+**Text interface**
+- Live worker table, node and network status, your share of the network and expected blocks a day.
+- `S` settings: change options while mining, `W` saves them to `config.yaml`.
+- `L` log, `Q` quit.
+- An owl hoots when you find a block (`O` for a preview).
+- Under systemd, docker or a pipe the bridge prints a plain stats table instead.
+
+## Quick start
+
+1. Download the file for your system from [Releases](../../releases), or build it: `go build -o fkfc-bridge ./cmd/htnbridge`
+2. Start it. With no `config.yaml` in the folder it writes one with default settings.
+3. Set your node in `config.yaml` (`hoosat_address`), or press `S` in the interface.
+4. Point your miners at `stratum+tcp://<this machine>:5555` with your wallet as the user name: `hoosat:yourwallet.workername`
+
+A `config.yaml` from the official bridge works as it is.
+
+```yaml
+hoosat_address: "127.0.0.1:42420"
+backup_nodes:
+  - "192.168.1.20:42420"
+auto_tune: true
+shares_per_min: 20
+```
+
+Licence: MIT, as the original. The original README follows.
+
+---
+
 # Hoosat (HTN) Stratum Bridge
 
 This is a [forked](https://github.com/onemorebsmith/kaspa-stratum-bridge) lightweight daemon that allows mining to a local (or remote) hoosat node using stratum-base miners.

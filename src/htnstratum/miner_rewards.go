@@ -224,7 +224,7 @@ func findMinedBluesFromMergeSet(api *HtnApi, hashes []string) []minedBlue {
 		if len(h) != 64 {
 			continue
 		}
-		br, err := api.hoosat.GetBlock(h, true)
+		br, err := api.rawNode().GetBlock(h, true)
 		if err != nil || br == nil || br.Block == nil {
 			continue
 		}
@@ -246,7 +246,7 @@ func findMinedBluesFromMergeSet(api *HtnApi, hashes []string) []minedBlue {
 func fetchAddedChainBlocksFrom(api *HtnApi, startHash string, capLimit int) ([]*appmessage.GetBlockResponseMessage, error) {
 	// Prefer VSPC: efficient incremental chain delta
 	if startHash != "" {
-		if resp, err := api.hoosat.GetVirtualSelectedParentChainFromBlock(startHash, false); err == nil && resp != nil {
+		if resp, err := api.rawNode().GetVirtualSelectedParentChainFromBlock(startHash, false); err == nil && resp != nil {
 			// Expect the typed response in the current SDK
 			if v, ok := any(resp).(*appmessage.GetVirtualSelectedParentChainFromBlockResponseMessage); ok && v != nil && len(v.AddedChainBlockHashes) > 0 {
 				hashes := v.AddedChainBlockHashes
@@ -258,7 +258,7 @@ func fetchAddedChainBlocksFrom(api *HtnApi, startHash string, capLimit int) ([]*
 				out := make([]*appmessage.GetBlockResponseMessage, 0, len(hashes))
 				for i := len(hashes) - 1; i >= 0; i-- {
 					h := hashes[i]
-					br, err := api.hoosat.GetBlock(h, true) // include tx to parse coinbase
+					br, err := api.rawNode().GetBlock(h, true) // include tx to parse coinbase
 					if err != nil || br == nil || br.Block == nil || br.Block.VerboseData == nil {
 						continue
 					}
@@ -270,7 +270,7 @@ func fetchAddedChainBlocksFrom(api *HtnApi, startHash string, capLimit int) ([]*
 	}
 
 	// Fallback: walk backward from a tip along selected-parent until we hit startHash or capLimit
-	dag, err := api.hoosat.GetBlockDAGInfo()
+	dag, err := api.rawNode().GetBlockDAGInfo()
 	if err != nil {
 		return nil, err
 	}
@@ -282,7 +282,7 @@ func fetchAddedChainBlocksFrom(api *HtnApi, startHash string, capLimit int) ([]*
 	out := make([]*appmessage.GetBlockResponseMessage, 0, capLimit)
 
 	for capLimit <= 0 || len(out) < capLimit {
-		br, err := api.hoosat.GetBlock(cur, true)
+		br, err := api.rawNode().GetBlock(cur, true)
 		if err != nil || br == nil || br.Block == nil || br.Block.VerboseData == nil {
 			break
 		}
@@ -304,7 +304,7 @@ func fetchAddedChainBlocksFrom(api *HtnApi, startHash string, capLimit int) ([]*
 
 // fetchRecentChainBlocks returns the last `limit` blocks along the selected-parent chain.
 func fetchRecentChainBlocks(api *HtnApi, limit int) ([]*appmessage.GetBlockResponseMessage, error) {
-	dag, err := api.hoosat.GetBlockDAGInfo()
+	dag, err := api.rawNode().GetBlockDAGInfo()
 	if err != nil {
 		return nil, err
 	}
@@ -316,7 +316,7 @@ func fetchRecentChainBlocks(api *HtnApi, limit int) ([]*appmessage.GetBlockRespo
 	out := make([]*appmessage.GetBlockResponseMessage, 0, limit)
 
 	for len(out) < limit {
-		br, err := api.hoosat.GetBlock(cur, true) // include transactions
+		br, err := api.rawNode().GetBlock(cur, true) // include transactions
 		if err != nil || br == nil || br.Block == nil || br.Block.VerboseData == nil {
 			break
 		}

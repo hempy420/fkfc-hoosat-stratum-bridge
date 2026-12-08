@@ -2,9 +2,12 @@ package htnstratum
 
 import (
 	"context"
-	"fmt"
+	"io"
+	"log"
 	"net/http"
 	"os"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/HoosatNetwork/htn-stratum-bridge/src/gostratum"
@@ -13,43 +16,61 @@ import (
 	"go.uber.org/zap/zapcore"
 )
 
-const version = "v1.9.0"
+const bridgeName = "fkfc-bridge"
+const bridgeTitle = "FKFC Hoosat Stratum Bridge"
+const version = "0.1.0"
+const upstreamVersion = "htn-stratum-bridge v1.9.0"
 const minBlockWaitTime = 100 * time.Millisecond
 
-type BridgeConfig struct {
-	StratumPort       string        `yaml:"stratum_port"`
-	RPCServer         string        `yaml:"hoosat_address"`
-	PromPort          string        `yaml:"prom_port"`
-	PrintStats        bool          `yaml:"print_stats"`
-	RollingStats      bool          `yaml:"rolling_stats"`
-	UseLogFile        bool          `yaml:"log_to_file"`
-	HealthCheckPort   string        `yaml:"health_check_port"`
-	SoloMining        bool          `yaml:"solo_mining"`
-	BlockWaitTime     time.Duration `yaml:"block_wait_time"`
-	MinShareDiff      float64       `yaml:"min_share_diff"`
-	VarDiff           bool          `yaml:"var_diff"`
-	SharesPerMin      uint          `yaml:"shares_per_min"`
-	VarDiffStats      bool          `yaml:"var_diff_stats"`
-	ExtranonceSize    uint          `yaml:"extranonce_size"`
-	MineWhenNotSynced bool          `yaml:"mine_when_not_synced"`
-	Poll              int64         `yaml:"poll"`
-	Vote              int64         `yaml:"vote"`
-
-	// GbtCacheTTL is how long to cache GetBlockTemplate responses per payout address.
-	// A value of 0 (the default) disables caching.
-	GbtCacheTTL                 time.Duration `yaml:"gbt_cache_ttl"`
-	RemoveDisconnectedFromStats bool          `yaml:"remove_disconnected_from_stats"`
+// logRing keeps the latest log lines for the text interface.
+type logRing struct {
+	mu    sync.Mutex
+	lines []string
+	max   int
+	part  string
 }
 
-func configureZap(cfg BridgeConfig) (*zap.SugaredLogger, func()) {
+func newLogRing(max int) *logRing { return &logRing{max: max} }
+
+func (r *logRing) Write(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	text := r.part + string(p)
+	parts := strings.Split(text, "\n")
+	r.part = parts[len(parts)-1]
+	for _, line := range parts[:len(parts)-1] {
+		line = strings.TrimRight(line, "\r")
+		if line == "" {
+			continue
+		}
+		r.lines = append(r.lines, strings.ReplaceAll(line, "\t", " "))
+	}
+	if over := len(r.lines) - r.max; over > 0 {
+		r.lines = append([]string(nil), r.lines[over:]...)
+	}
+	return len(p), nil
+}
+
+func (r *logRing) tail(n int) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if n > len(r.lines) {
+		n = len(r.lines)
+	}
+	return append([]string(nil), r.lines[len(r.lines)-n:]...)
+}
+
+func configureZap(cfg BridgeConfig, console io.Writer) (*zap.SugaredLogger, func()) {
 	pe := zap.NewProductionEncoderConfig()
-	pe.EncodeTime = zapcore.RFC3339TimeEncoder
-	fileEncoder := zapcore.NewJSONEncoder(pe)
+	pe.EncodeTime = zapcore.TimeEncoderOfLayout("15:04:05")
+	fileCfg := zap.NewProductionEncoderConfig()
+	fileCfg.EncodeTime = zapcore.RFC3339TimeEncoder
+	fileEncoder := zapcore.NewJSONEncoder(fileCfg)
 	consoleEncoder := zapcore.NewConsoleEncoder(pe)
+	consoleCore := zapcore.NewCore(consoleEncoder, zapcore.AddSync(console), zap.InfoLevel)
 
 	if !cfg.UseLogFile {
-		return zap.New(zapcore.NewCore(consoleEncoder,
-			zapcore.AddSync(colorable.NewColorableStdout()), zap.InfoLevel)).Sugar(), func() {}
+		return zap.New(consoleCore).Sugar(), func() {}
 	}
 
 	// log file fun
@@ -59,24 +80,80 @@ func configureZap(cfg BridgeConfig) (*zap.SugaredLogger, func()) {
 	}
 	core := zapcore.NewTee(
 		zapcore.NewCore(fileEncoder, zapcore.AddSync(logFile), zap.InfoLevel),
-		zapcore.NewCore(consoleEncoder, zapcore.AddSync(colorable.NewColorableStdout()), zap.InfoLevel),
+		consoleCore,
 	)
 	return zap.New(core).Sugar(), func() { logFile.Close() }
 }
 
-func ListenAndServe(cfg BridgeConfig) error {
-	logger, logCleanup := configureZap(cfg)
+// Bridge is a running bridge: the pieces the text interface looks at.
+type Bridge struct {
+	Settings *Settings
+	api      *HtnApi
+	shares   *shareHandler
+	clients  *clientListener
+	logs     *logRing
+	started  time.Time
+
+	blockMu sync.Mutex
+	blocks  []BlockEvent
+	blockCh chan BlockEvent
+}
+
+func (b *Bridge) recordBlock(ev BlockEvent) {
+	b.blockMu.Lock()
+	b.blocks = append(b.blocks, ev)
+	if len(b.blocks) > 50 {
+		b.blocks = b.blocks[len(b.blocks)-50:]
+	}
+	b.blockMu.Unlock()
+	select {
+	case b.blockCh <- ev:
+	default:
+	}
+}
+
+func (b *Bridge) lastBlock() (BlockEvent, bool) {
+	b.blockMu.Lock()
+	defer b.blockMu.Unlock()
+	if len(b.blocks) == 0 {
+		return BlockEvent{}, false
+	}
+	return b.blocks[len(b.blocks)-1], true
+}
+
+// testBridgeHook lets tests reach the running bridge.
+var testBridgeHook func(*Bridge)
+
+// ListenAndServe runs the bridge until it fails or the user quits.
+func ListenAndServe(cfg BridgeConfig, configPath string) error {
+	return listenAndServe(context.Background(), cfg, configPath, nil)
+}
+
+func listenAndServe(parent context.Context, cfg BridgeConfig, configPath string, dial func(string) (nodeClient, error)) error {
+	settings := NewSettings(cfg, configPath)
+	cfg = settings.Get()
+
+	useTUI := cfg.TUI && dial == nil && terminalAvailable()
+	bridge := &Bridge{Settings: settings, started: time.Now(), logs: newLogRing(1000), blockCh: make(chan BlockEvent, 8)}
+
+	var console io.Writer = colorable.NewColorableStdout()
+	if useTUI {
+		console = bridge.logs
+		log.SetOutput(bridge.logs)
+		log.SetFlags(log.Ltime)
+	}
+	logger, logCleanup := configureZap(cfg, console)
 	defer logCleanup()
 
 	if cfg.PromPort != "" {
 		StartPromServer(logger, cfg.PromPort)
 	}
 
-	blockWaitTime := max(cfg.BlockWaitTime, minBlockWaitTime)
-	htnApi, err := NewHoosatAPI(cfg.RPCServer, blockWaitTime, logger, cfg.GbtCacheTTL)
+	htnApi, err := NewHoosatAPI(settings, logger, dial)
 	if err != nil {
 		return err
 	}
+	bridge.api = htnApi
 
 	if cfg.HealthCheckPort != "" {
 		logger.Info("enabling health check on port " + cfg.HealthCheckPort)
@@ -89,22 +166,28 @@ func ListenAndServe(cfg BridgeConfig) error {
 		go http.ListenAndServe(cfg.HealthCheckPort, nil)
 	}
 
-	shareHandler := newShareHandler(htnApi.hoosat, cfg.RollingStats, htnApi.invalidateGBTCache, cfg.MineWhenNotSynced)
-	minDiff := cfg.MinShareDiff
-	if minDiff == 0 {
-		minDiff = 4
+	shareHandler := newShareHandler(htnApi.nodes, cfg.RollingStats, htnApi.invalidateGBTCache, cfg.MineWhenNotSynced)
+	shareHandler.settings = settings
+	shareHandler.logger = logger
+	shareHandler.isSynced = htnApi.IsSynced
+	shareHandler.netHashrate = func() float64 { return float64(htnApi.netHashrate.Load()) }
+	shareHandler.onBlock = bridge.recordBlock
+	bridge.shares = shareHandler
+
+	clientHandler := newClientListener(logger, shareHandler, settings, int8(cfg.ExtranonceSize))
+	bridge.clients = clientHandler
+	if testBridgeHook != nil {
+		testBridgeHook(bridge)
 	}
-	extranonceSize := min(cfg.ExtranonceSize, 3)
-	clientHandler := newClientListener(logger, shareHandler, minDiff, int8(extranonceSize), cfg.RemoveDisconnectedFromStats)
 	shareHandler.onBlockSolved = func() {
-		clientHandler.NewBlockAvailable(htnApi, cfg.SoloMining, cfg.Poll, cfg.Vote, cfg.MineWhenNotSynced)
+		clientHandler.NewBlockAvailable(htnApi)
 	}
 	handlers := gostratum.DefaultHandlers()
 	// override the submit handler with an actual useful handler
 	handlers[string(gostratum.StratumMethodSubmit)] =
 		func(ctx *gostratum.StratumContext, event gostratum.JsonRpcEvent) error {
-			if err := shareHandler.HandleSubmit(ctx, event, cfg.SoloMining); err != nil {
-				fmt.Printf("Error handling submit: %s", err)
+			if err := shareHandler.HandleSubmit(ctx, event, settings.Get().SoloMining); err != nil {
+				ctx.Logger.Debug("error handling submit", zap.Error(err))
 			}
 			return nil
 		}
@@ -117,6 +200,7 @@ func ListenAndServe(cfg BridgeConfig) error {
 				return err
 			}
 			clientHandler.shareHandler.getCreateStats(ctx)
+			logger.Info("miner connected: ", statsKey(ctx), " (", ctx.RemoteAddr, ", ", ctx.RemoteApp, ")")
 			return nil
 		}
 
@@ -128,19 +212,34 @@ func ListenAndServe(cfg BridgeConfig) error {
 		Logger:         logger.Desugar(),
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
-	htnApi.Start(ctx, cfg, func() {
-		clientHandler.NewBlockAvailable(htnApi, cfg.SoloMining, cfg.Poll, cfg.Vote, cfg.MineWhenNotSynced)
+	htnApi.Start(ctx, func() {
+		clientHandler.NewBlockAvailable(htnApi)
 	})
 
-	if cfg.VarDiff || cfg.SoloMining {
-		go shareHandler.startVardiffThread(cfg.SharesPerMin, cfg.VarDiffStats)
-	}
+	go clientHandler.startTuneThread()
 
-	if cfg.PrintStats {
+	if !useTUI {
 		go shareHandler.startStatsThread()
 	}
 
-	return gostratum.NewListener(stratumConfig).Listen(context.Background())
+	logger.Info(bridgeTitle, " ", version, " (based on ", upstreamVersion, ") listening on ", cfg.StratumPort)
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- gostratum.NewListener(stratumConfig).Listen(ctx) }()
+
+	if useTUI {
+		uiErr := runTUI(ctx, bridge)
+		cancel()
+		select {
+		case err := <-errCh:
+			if uiErr == nil && err != context.Canceled {
+				return err
+			}
+		case <-time.After(2 * time.Second):
+		}
+		return uiErr
+	}
+	return <-errCh
 }

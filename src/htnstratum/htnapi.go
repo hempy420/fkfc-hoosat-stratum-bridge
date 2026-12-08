@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/HoosatNetwork/HTND/v2/app/appmessage"
-	"github.com/HoosatNetwork/HTND/v2/infrastructure/network/rpcclient"
 	"github.com/HoosatNetwork/htn-stratum-bridge/src/gostratum"
 	"github.com/pkg/errors"
 	"go.uber.org/zap"
@@ -26,11 +25,10 @@ type HtnApi struct {
 	address       string
 	blockWaitTime time.Duration
 	logger        *zap.SugaredLogger
-	hoosat        *rpcclient.RPCClient
-	connected     bool
+	nodes         *nodePool
+	settings      *Settings
 
-	// synced tracks the latest observed node sync status from GetInfo().
-	// It is updated periodically by the block template listener.
+	// synced is the sync state of the node in use, updated by the node pool.
 	synced atomic.Bool
 
 	// GBT response cache (per payout address)
@@ -44,33 +42,102 @@ type HtnApi struct {
 
 	// DO NOT LET GBT RACE!!!
 	nodeCallMu sync.Mutex
+
+	// latest network figures, for the stats display
+	netHashrate atomic.Uint64
+	netDiff     atomic.Uint64 // math.Float64bits
+
+	wake chan struct{} // new template, node switch or sync change: send work now
 }
 
-func NewHoosatAPI(address string, blockWaitTime time.Duration, logger *zap.SugaredLogger, gbtCacheTTL time.Duration) (*HtnApi, error) {
-	client, err := rpcclient.NewRPCClient(address)
-	if err != nil {
-		return nil, err
+func NewHoosatAPI(settings *Settings, logger *zap.SugaredLogger, dial func(string) (nodeClient, error)) (*HtnApi, error) {
+	cfg := settings.Get()
+	if dial == nil {
+		dial = dialHoosatNode
 	}
-
-	return &HtnApi{
-		address:       address,
-		blockWaitTime: blockWaitTime,
-		logger:        logger.With(zap.String("component", "hoosatapi:"+address)),
-		hoosat:        client,
-		connected:     true,
+	api := &HtnApi{
+		address:       cfg.RPCServer,
+		blockWaitTime: cfg.BlockWaitTime,
+		logger:        logger.With(zap.String("component", "hoosatapi")),
+		settings:      settings,
 		gbtCache:      make(map[string]*gbtCacheEntry),
-		gbtCacheTTL:   gbtCacheTTL,
-	}, nil
-}
-
-func (htnApi *HtnApi) Start(ctx context.Context, cfg BridgeConfig, blockCb func()) {
-	if !cfg.MineWhenNotSynced {
-		if err := htnApi.waitForSync(ctx, true); err != nil {
-			htnApi.logger.Warn("sync wait interrupted; bridge may not produce work", zap.Error(err))
-			return
+		gbtCacheTTL:   cfg.GbtCacheTTL,
+		wake:          make(chan struct{}, 1),
+	}
+	api.nodes = newNodePool(cfg.nodeList(), dial, api.logger)
+	api.nodes.onNewTemplate = func() {
+		// A new block template exists: a cached template would hand miners stale parents.
+		api.invalidateGBTCache()
+		api.wakeUp()
+	}
+	api.nodes.onSwitch = func(string) {
+		api.invalidateGBTCache()
+		api.wakeUp()
+	}
+	api.nodes.onSynced = func(s bool) {
+		if api.synced.Swap(s) != s && s {
+			api.wakeUp() // node just became synced; nudge a fresh job out immediately
 		}
 	}
-	go htnApi.startBlockTemplateListener(ctx, cfg.MineWhenNotSynced, blockCb)
+	settings.OnChange(func(old, now BridgeConfig) {
+		api.gbtCacheMu.Lock()
+		api.gbtCacheTTL = now.GbtCacheTTL
+		clear(api.gbtCache)
+		api.gbtCacheMu.Unlock()
+		if strings.Join(old.nodeList(), ",") != strings.Join(now.nodeList(), ",") {
+			api.nodes.setNodes(now.nodeList(), true)
+		}
+	})
+	return api, nil
+}
+
+func (htnApi *HtnApi) wakeUp() {
+	// Buffer + non-blocking send so notification callbacks never block.
+	select {
+	case htnApi.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (htnApi *HtnApi) cacheTTL() time.Duration {
+	htnApi.gbtCacheMu.Lock()
+	defer htnApi.gbtCacheMu.Unlock()
+	return htnApi.gbtCacheTTL
+}
+
+type rewardsNode interface {
+	GetBlock(hash string, includeTransactions bool) (*appmessage.GetBlockResponseMessage, error)
+	GetVirtualSelectedParentChainFromBlock(startHash string, includeAcceptedTransactionIDs bool) (*appmessage.GetVirtualSelectedParentChainFromBlockResponseMessage, error)
+	GetBlockDAGInfo() (*appmessage.GetBlockDAGInfoResponseMessage, error)
+}
+
+type noRewardsNode struct{}
+
+func (noRewardsNode) GetBlock(string, bool) (*appmessage.GetBlockResponseMessage, error) {
+	return nil, errNoNode
+}
+func (noRewardsNode) GetVirtualSelectedParentChainFromBlock(string, bool) (*appmessage.GetVirtualSelectedParentChainFromBlockResponseMessage, error) {
+	return nil, errNoNode
+}
+func (noRewardsNode) GetBlockDAGInfo() (*appmessage.GetBlockDAGInfoResponseMessage, error) {
+	return nil, errNoNode
+}
+
+// rawNode gives the rewards pages the node in use.
+func (htnApi *HtnApi) rawNode() rewardsNode {
+	if htnApi.nodes == nil {
+		return noRewardsNode{}
+	}
+	r, err := htnApi.nodes.raw()
+	if err != nil {
+		return noRewardsNode{}
+	}
+	return r
+}
+
+func (htnApi *HtnApi) Start(ctx context.Context, blockCb func()) {
+	htnApi.nodes.start()
+	go htnApi.startBlockTemplateListener(ctx, blockCb)
 	go htnApi.startStatsThread(ctx)
 	go htnApi.startCacheCleanupThread(ctx)
 }
@@ -79,46 +146,42 @@ func (htnApi *HtnApi) IsSynced() bool {
 	return htnApi.synced.Load()
 }
 
-func (htnApi *HtnApi) checkSyncState() (bool, error) {
-	clientInfo, err := htnApi.hoosat.GetInfo()
-	if err != nil {
-		return false, err
-	}
-	htnApi.synced.Store(clientInfo.IsSynced)
-	return clientInfo.IsSynced, nil
-}
-
 func (htnApi *HtnApi) startStatsThread(ctx context.Context) {
 	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	first := time.After(8 * time.Second)
 	for {
 		select {
 		case <-ctx.Done():
 			htnApi.logger.Warn("context cancelled, stopping stats thread")
 			return
+		case <-first:
 		case <-ticker.C:
-			dagResponse, err := htnApi.hoosat.GetBlockDAGInfo()
-			if err != nil {
-				htnApi.logger.Warn("failed to get network hashrate from hoosat, prom stats will be out of date", zap.Error(err))
-				continue
-			}
-			response, err := htnApi.hoosat.EstimateNetworkHashesPerSecond(dagResponse.TipHashes[0], 1000)
-			if err != nil {
-				htnApi.logger.Warn("failed to get network hashrate from hoosat, prom stats will be out of date", zap.Error(err))
-				continue
-			}
-			RecordNetworkStats(response.NetworkHashesPerSecond, dagResponse.BlockCount, dagResponse.Difficulty)
 		}
+		node, err := htnApi.nodes.client()
+		if err != nil {
+			continue
+		}
+		dagResponse, err := node.GetBlockDAGInfo()
+		if err != nil || len(dagResponse.TipHashes) == 0 {
+			htnApi.logger.Warn("failed to get network hashrate from hoosat, prom stats will be out of date", zap.Error(err))
+			continue
+		}
+		response, err := node.EstimateNetworkHashesPerSecond(dagResponse.TipHashes[0], 1000)
+		if err != nil {
+			htnApi.logger.Warn("failed to get network hashrate from hoosat, prom stats will be out of date", zap.Error(err))
+			continue
+		}
+		htnApi.netHashrate.Store(response.NetworkHashesPerSecond)
+		RecordNetworkStats(response.NetworkHashesPerSecond, dagResponse.BlockCount, dagResponse.Difficulty)
 	}
 }
 
 // startCacheCleanupThread periodically evicts expired GBT cache entries so
 // the cache map does not grow unbounded when many distinct payout addresses
-// are seen over time.  It is a no-op when caching is disabled (TTL == 0).
+// are seen over time.
 func (htnApi *HtnApi) startCacheCleanupThread(ctx context.Context) {
-	if htnApi.gbtCacheTTL == 0 {
-		return
-	}
-	ticker := time.NewTicker(htnApi.gbtCacheTTL * 2)
+	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
 		select {
@@ -137,133 +200,46 @@ func (htnApi *HtnApi) startCacheCleanupThread(ctx context.Context) {
 }
 
 func (htnApi *HtnApi) invalidateGBTCache() {
-	// If caching is disabled, nothing to do.
-	if htnApi.gbtCacheTTL == 0 {
-		return
-	}
-
 	htnApi.gbtCacheMu.Lock()
 	clear(htnApi.gbtCache)
 	htnApi.gbtCacheMu.Unlock()
 }
 
-func (htnApi *HtnApi) reconnect() error {
-	if htnApi.hoosat != nil {
-		return htnApi.hoosat.Reconnect()
-	}
-
-	client, err := rpcclient.NewRPCClient(htnApi.address)
-	if err != nil {
-		return err
-	}
-	htnApi.hoosat = client
-	htnApi.invalidateGBTCache()
-	return nil
-}
-
-func (htnApi *HtnApi) waitForSync(ctx context.Context, verbose bool) error {
-	if verbose {
-		htnApi.logger.Info("checking hoosat sync state")
-	}
-
-	ticker := time.NewTicker(5 * time.Second)
-	defer ticker.Stop()
-
-	for {
-		synced, err := htnApi.checkSyncState()
-		if err == nil && synced {
-			if verbose {
-				htnApi.logger.Info("HTN synced, starting server")
-			}
-			return nil
-		}
-		if err != nil {
-			htnApi.logger.Warn("failed to check HTN sync state", zap.Error(err))
-			if err := htnApi.reconnect(); err != nil {
-				htnApi.logger.Warn("failed to reconnect to hoosat", zap.Error(err))
-			}
-		} else {
-			htnApi.logger.Warn("HTN is not synced, waiting for sync before starting bridge")
-		}
-
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-		}
-	}
-}
-
-func (htnApi *HtnApi) startBlockTemplateListener(ctx context.Context, mineWhenNotSynced bool, blockReadyCb func()) {
-	// Buffer + non-blocking send so notification callbacks never deadlock
-	// when the listener is temporarily paused.
-	blockReadyChan := make(chan struct{}, 1)
-	err := htnApi.hoosat.RegisterForNewBlockTemplateNotifications(func(_ *appmessage.NewBlockTemplateNotificationMessage) {
-		select {
-		case blockReadyChan <- struct{}{}:
-		default:
-		}
-	})
-	if err != nil {
-		htnApi.logger.Error("fatal: failed to register for block notifications from hoosat")
-	}
-
-	blockTicker := time.NewTicker(htnApi.blockWaitTime)
+func (htnApi *HtnApi) startBlockTemplateListener(ctx context.Context, blockReadyCb func()) {
+	wait := htnApi.settings.Get().BlockWaitTime
+	blockTicker := time.NewTicker(wait)
 	defer blockTicker.Stop()
-	syncTicker := time.NewTicker(5 * time.Second)
-	defer syncTicker.Stop()
-
-	// Prime sync state.
-	if _, err := htnApi.checkSyncState(); err != nil {
-		htnApi.logger.Warn("initial sync check failed", zap.Error(err))
-		if err := htnApi.reconnect(); err != nil {
-			htnApi.logger.Warn("initial reconnect failed", zap.Error(err))
-		}
-	}
-	prevSynced := htnApi.IsSynced()
 	lastNotSyncedLog := time.Now().Add(-time.Hour)
 
 	for {
+		fromNode := false
 		select {
 		case <-ctx.Done():
 			htnApi.logger.Warn("context cancelled, stopping block update listener")
 			return
-		case <-syncTicker.C:
-			synced, err := htnApi.checkSyncState()
-			if err != nil {
-				htnApi.logger.Warn("error checking hoosat sync state, attempting reconnect", zap.Error(err))
-				if err := htnApi.reconnect(); err != nil {
-					htnApi.logger.Warn("error reconnecting to hoosat", zap.Error(err))
-				}
-				continue
-			}
-			if synced && !prevSynced && !mineWhenNotSynced {
-				// Node just became synced; nudge a fresh job out immediately.
-				blockReadyCb()
-				blockTicker.Reset(htnApi.blockWaitTime)
-			}
-			prevSynced = synced
-		case <-blockReadyChan:
-			// A new block template exists: a cached template would hand miners stale parents.
-			htnApi.invalidateGBTCache()
-			if mineWhenNotSynced || htnApi.IsSynced() {
-				blockReadyCb()
-				blockTicker.Reset(htnApi.blockWaitTime)
-				continue
-			}
-			if time.Since(lastNotSyncedLog) > 30*time.Second {
-				htnApi.logger.Warn("HTN is not synced; mining is paused (set mine_when_not_synced: true to override)")
-				lastNotSyncedLog = time.Now()
-			}
+		case <-htnApi.wake:
+			fromNode = true
 		case <-blockTicker.C: // timeout, manually check for new blocks
-			if mineWhenNotSynced || htnApi.IsSynced() {
-				blockReadyCb()
-				continue
+		}
+		cfg := htnApi.settings.Get()
+		if cfg.BlockWaitTime != wait {
+			wait = cfg.BlockWaitTime
+			blockTicker.Reset(wait)
+		}
+		if cfg.MineWhenNotSynced || htnApi.IsSynced() {
+			blockReadyCb()
+			if fromNode {
+				blockTicker.Reset(wait)
 			}
-			if time.Since(lastNotSyncedLog) > 30*time.Second {
+			continue
+		}
+		if time.Since(lastNotSyncedLog) > 30*time.Second {
+			if htnApi.nodes.activeAddr() == "" {
+				htnApi.logger.Warn("no hoosat node is reachable; mining is paused")
+			} else {
 				htnApi.logger.Warn("HTN is not synced; mining is paused (set mine_when_not_synced: true to override)")
-				lastNotSyncedLog = time.Now()
 			}
+			lastNotSyncedLog = time.Now()
 		}
 	}
 }
@@ -284,6 +260,11 @@ func sanitizeWorkerID(s string) string {
 
 func (htnApi *HtnApi) GetBlockTemplate(client *gostratum.StratumContext, poll int64, vote int64) (*appmessage.GetBlockTemplateResponseMessage, error) {
 	payoutAddress := client.WalletAddr
+	node, err := htnApi.nodes.client()
+	if err != nil {
+		return nil, err
+	}
+	ttl := htnApi.cacheTTL()
 
 	// Build extraData string.
 	// For normal mining when caching is enabled, we keep extraData constant so multiple
@@ -291,31 +272,24 @@ func (htnApi *HtnApi) GetBlockTemplate(client *gostratum.StratumContext, poll in
 	// For poll/vote we preserve the previous behavior (includes worker attribution).
 	var extraData string
 	if poll != 0 && vote != 0 {
-		extraData = fmt.Sprintf(`'%s' via htn-stratum-bridge_%s as worker %s poll %d vote %d`,
-			client.RemoteApp, version, sanitizeWorkerID(client.WorkerName), poll, vote)
-	} else if htnApi.gbtCacheTTL > 0 {
-		extraData = fmt.Sprintf(`Mined via htn-stratum-bridge version %s`, version)
+		extraData = fmt.Sprintf(`'%s' via %s_%s as worker %s poll %d vote %d`,
+			client.RemoteApp, bridgeName, version, sanitizeWorkerID(client.WorkerName), poll, vote)
+	} else if ttl > 0 {
+		extraData = fmt.Sprintf(`Mined via %s version %s`, bridgeName, version)
 	} else {
-		extraData = fmt.Sprintf(`'%s' via htn-stratum-bridge_%s as worker %s`,
-			client.RemoteApp, version, sanitizeWorkerID(client.WorkerName))
+		extraData = fmt.Sprintf(`'%s' via %s_%s as worker %s`,
+			client.RemoteApp, bridgeName, version, sanitizeWorkerID(client.WorkerName))
 	}
 
 	// Use cache only for normal mining templates (poll/vote templates must remain uncached,
 	// because their extraData differs).
-	if htnApi.gbtCacheTTL > 0 && poll == 0 && vote == 0 {
+	if ttl > 0 && poll == 0 && vote == 0 {
 		htnApi.gbtCacheMu.Lock()
 		entry, ok := htnApi.gbtCache[payoutAddress]
-		if ok && time.Since(entry.fetchedAt) < htnApi.gbtCacheTTL {
+		if ok && time.Since(entry.fetchedAt) < ttl {
 			cached := entry.template
 			htnApi.gbtCacheMu.Unlock()
-
-			hits := atomic.AddUint64(&htnApi.gbtCacheHits, 1)
-			misses := atomic.LoadUint64(&htnApi.gbtCacheMisses)
-			total := hits + misses
-			if total%1000 == 0 {
-				rate := (float64(hits) / float64(total)) * 100.0
-				htnApi.logger.Debug("GBT cache hit rate %.2f%% (%d/%d), ttl=%s", rate, hits, total, htnApi.gbtCacheTTL)
-			}
+			atomic.AddUint64(&htnApi.gbtCacheHits, 1)
 			return cached, nil
 		}
 		htnApi.gbtCacheMu.Unlock()
@@ -324,7 +298,7 @@ func (htnApi *HtnApi) GetBlockTemplate(client *gostratum.StratumContext, poll in
 		// Cache miss or expired – fetch outside the lock.
 		// BUT STILL STOP RACING!!
 		htnApi.nodeCallMu.Lock()
-		template, err := htnApi.hoosat.GetBlockTemplate(payoutAddress, extraData)
+		template, err := node.GetBlockTemplate(payoutAddress, extraData)
 		htnApi.nodeCallMu.Unlock()
 
 		if err != nil {
@@ -339,7 +313,7 @@ func (htnApi *HtnApi) GetBlockTemplate(client *gostratum.StratumContext, poll in
 	// Cache disabled or poll/vote path.
 	// This has never had a lock, but it needs one to stop cross pollution of GBTs
 	htnApi.nodeCallMu.Lock()
-	template, err := htnApi.hoosat.GetBlockTemplate(payoutAddress, extraData)
+	template, err := node.GetBlockTemplate(payoutAddress, extraData)
 	htnApi.nodeCallMu.Unlock()
 
 	if err != nil {

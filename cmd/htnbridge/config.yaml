@@ -1,63 +1,64 @@
-# stratum_listen_port: the port that will be listening for incoming stratum traffic
-# Note `:PORT` format is needed if not specifiying a specific ip range
-stratum_port: :55555
+# fkfc-bridge configuration. Written by the bridge; comments are regenerated on save.
 
-# hoosat_address: address/port of the rpc server for hoosat, typically 13110
-# For a list of public nodes, run `nslookup mainnet-dnsseed.daglabs-dev.com`
-# uncomment for to use a public node
-#hoosat_address: 192.168.1.170:42453
-hoosat_address: 127.0.0.1:42420
+# stratum_port: where miners connect. `:PORT` listens on every address.
+stratum_port: ":5555"
 
-# min_share_diff: only accept shares of the specified difficulty (or higher) from
-# the miner(s).  Higher values will reduce the number of shares submitted, thereby
-# reducing network traffic and server load, while lower values will increase the
-# number of shares submitted, thereby reducing the amount of time needed for
-# accurate hashrate measurements
-min_share_diff: 0.0001
+# hoosat_address: the node the bridge mines on (HTND RPC, usually port 42420).
+hoosat_address: "127.0.0.1:42420"
 
-# block_wait_time: time to wait since last new block message from hoosat before
-# manually requesting a new block
-# block_wait_time: 500ms
+# backup_nodes: used in this order when the node above is down or not synced.
+# The bridge goes back up the list once a node there is healthy again.
+backup_nodes: []
+#  - 192.168.1.20:42420
 
-# extranonce_size: size in bytes of extranonce, from 0 (no extranonce) to 3.
-# With no extranonce (0), all clients will search through the same nonce-space,
-# therefore performing duplicate work unless the miner(s) implement client
-# side nonce randomizing.  More bytes allow for more clients with unique
-# nonce-spaces (i.e. no overlapping work), but reduces the per client
-# overall nonce-space (though with 1s block times, this shouldn't really
-# be a concern).
-# 1 byte = 256 clients, 2 bytes = 65536, 3 bytes = 16777216.
-#extranonce_size: 1
+# auto_tune: the bridge picks each miner's share difficulty so that it sends
+# about shares_per_min shares a minute. Fast rigs stop flooding the bridge,
+# slow ones send enough shares for a steady hashrate reading.
+auto_tune: true
+shares_per_min: 20
 
-# print_stats: if true will print stats to the console, false just workers
-# joining/disconnecting, blocks found, and errors will be printed
+# min_share_diff: the share difficulty a miner starts with (and keeps, when
+# auto_tune is off). 1 = 4.29 GH of work per share.
+min_share_diff: 0.02
+
+# solo_mining: send miners the network difficulty, so they only report blocks.
+# Blocks go to the node either way; leave this off to get hashrate readings.
+solo_mining: false
+
+# block_wait_time: ask the node for a new template this long after the last
+# new-block message, in case a message was missed.
+block_wait_time: 100ms
+
+# gbt_cache_ttl: share one block template between miners of the same wallet
+# for this long. 0 = off. On removes per-worker attribution in the explorer.
+gbt_cache_ttl: 0s
+
+# extranonce_size: bytes of extranonce (0-3) so miners do not repeat each
+# other's work. Needs a restart.
+extranonce_size: 0
+
+# tui: full-screen text interface when started in a terminal. Under systemd,
+# docker or a pipe the bridge prints the plain stats table instead.
+tui: true
+# block_animation: the owl, when a block is found.
+block_animation: true
+
+# print_stats: print the stats table every 10 s when the text interface is off.
 print_stats: true
-
-# rolling_stats: if true will show daily rolling average hashrate and shares,
-# if false will show cumulative hashrate and shares since worker start
+# rolling_stats: share counts cover the last 24 h instead of since connect.
 rolling_stats: true
-
-# log_to_file: if true logs will be written to a file local to the executable
-log_to_file: true
-
-# prom_port: if this is specified prometheus will serve stats on the port provided
-# see readme for summary on how to get prom up and running using docker
-# you can get the raw metrics (along with default golang metrics) using
-# `curl http://localhost:{prom_port}/metrics`
-# Note `:PORT` format is needed if not specifiying a specific ip range
-prom_port: :2114
-
-
-mine_when_not_synced: false
-
-# gbt_cache_ttl: how long to cache GetBlockTemplate responses per payout address.
-# Caching reduces RPC load on the node when many workers request templates
-# simultaneously after a new block notification.
-# Set to 0 (or omit) to disable caching.
-# Settings this WILL remove the miner UserAgent / work attribution in the explorer for mined blocks
-gbt_cache_ttl: 190ms
-
-# Should disconnected clients be removed from the console stats
+# var_diff_stats: log every auto-tune difficulty change.
+var_diff_stats: false
+# remove_disconnected_from_stats: drop a worker's row when it disconnects.
 remove_disconnected_from_stats: true
 
+# log_to_file: also write the log to bridge.log next to the program.
+log_to_file: false
+# prom_port: serve prometheus metrics here (empty = off). Needs a restart.
+prom_port: ""
+# health_check_port: serve /readyz and the rewards pages (empty = off).
+health_check_port: ""
 
+mine_when_not_synced: false
+poll: 0
+vote: 0

@@ -2,8 +2,6 @@ package htnstratum
 
 import (
 	"fmt"
-	"log"
-	"math"
 	"math/big"
 	"sort"
 	"strconv"
@@ -15,7 +13,6 @@ import (
 	"github.com/HoosatNetwork/HTND/v2/domain/consensus/model/externalapi"
 
 	"github.com/HoosatNetwork/HTND/v2/domain/consensus/utils/consensushashing"
-	"github.com/HoosatNetwork/HTND/v2/infrastructure/network/rpcclient"
 	"github.com/HoosatNetwork/htn-stratum-bridge/src/gostratum"
 	"github.com/HoosatNetwork/htn-stratum-bridge/src/pow"
 	"github.com/pkg/errors"
@@ -23,42 +20,50 @@ import (
 	"go.uber.org/zap"
 )
 
-const varDiffThreadSleep = 5
-
+// WorkStats is one row of the stats table: a worker name, or the address of a
+// miner that gave none. Several connections can feed one row.
 type WorkStats struct {
-	BlocksFound        atomic.Int64
-	SharesFound        atomic.Int64
-	SharesDiff         atomic.Float64
-	StaleShares        atomic.Int64
-	InvalidShares      atomic.Int64
-	WorkerName         string
-	StartTime          time.Time
-	LastShare          time.Time
-	VarDiffStartTime   time.Time
-	VarDiffSharesFound atomic.Int64
-	VarDiffWindow      int
-	MinDiff            atomic.Float64
-	// Rolling share tracking for daily averages
-	RollingShares        map[int64]int64   // hour timestamp -> share count
-	RollingSharesDiff    map[int64]float64 // hour timestamp -> share difficulty sum
-	RollingStaleShares   map[int64]int64   // hour timestamp -> stale share count
-	RollingInvalidShares map[int64]int64   // hour timestamp -> invalid share count
-	rollingLock          sync.Mutex
+	BlocksFound   atomic.Int64
+	SharesFound   atomic.Int64
+	SharesDiff    atomic.Float64 // all proven work in GH: accepted shares plus stale ones with valid proof of work
+	StaleShares   atomic.Int64
+	InvalidShares atomic.Int64
+	LastShare     atomic.Int64   // unix nanoseconds
+	Diff          atomic.Float64 // share difficulty last sent
+	WorkerName    string
+	MinerApp      string
+	StartTime     time.Time
+	conns         int // open connections feeding this row (guarded by shareHandler.statsLock)
+	roll          rolling
+}
+
+// BlockEvent describes a block the node accepted from one of our miners.
+type BlockEvent struct {
+	Worker    string
+	Miner     string
+	BlueScore uint64
+	Hash      string
+	Time      time.Time
 }
 
 type shareHandler struct {
-	hoosat             *rpcclient.RPCClient
-	state              *MiningState
-	soloDiff           float64
+	nodes              *nodePool
+	settings           *Settings
 	stats              map[string]*WorkStats
 	statsLock          sync.Mutex
 	overall            WorkStats
+	start              time.Time
 	rollingStats       bool
-	tipBlueScore       uint64
+	soloDiff           atomic.Float64
+	tipBlueScore       atomic.Uint64
 	submitLock         sync.Mutex
 	invalidateGBTCache func()
 	onBlockSolved      func()
+	onBlock            func(BlockEvent)
+	isSynced           func() bool
+	netHashrate        func() float64
 	mineWhenNotSynced  bool
+	logger             *zap.SugaredLogger
 }
 
 type BanInfo struct {
@@ -93,123 +98,112 @@ func TryToBan(address string) {
 	bans = append(bans, BanInfo{Address: address, Times: 1})
 }
 
-func newShareHandler(hoosat *rpcclient.RPCClient, rollingStats bool, invalidateGBTCache func(), mineWhenNotSynced bool) *shareHandler {
-	return &shareHandler{
-		hoosat: hoosat,
-		stats:  map[string]*WorkStats{},
-		overall: WorkStats{
-			RollingShares:        make(map[int64]int64),
-			RollingSharesDiff:    make(map[int64]float64),
-			RollingStaleShares:   make(map[int64]int64),
-			RollingInvalidShares: make(map[int64]int64),
-		},
+func newShareHandler(nodes *nodePool, rollingStats bool, invalidateGBTCache func(), mineWhenNotSynced bool) *shareHandler {
+	sh := &shareHandler{
+		nodes:              nodes,
+		stats:              map[string]*WorkStats{},
+		start:              time.Now(),
 		rollingStats:       rollingStats,
-		statsLock:          sync.Mutex{},
 		invalidateGBTCache: invalidateGBTCache,
 		mineWhenNotSynced:  mineWhenNotSynced,
+		logger:             zap.NewNop().Sugar(),
 	}
+	sh.overall.StartTime = sh.start
+	return sh
+}
+
+func (sh *shareHandler) cfg() BridgeConfig {
+	if sh.settings == nil {
+		c := DefaultConfig()
+		c.RollingStats = sh.rollingStats
+		c.MineWhenNotSynced = sh.mineWhenNotSynced
+		return c
+	}
+	return sh.settings.Get()
+}
+
+func statsKey(ctx *gostratum.StratumContext) string {
+	if ctx.WorkerName != "" {
+		return ctx.WorkerName
+	}
+	return ctx.RemoteAddr
 }
 
 func (sh *shareHandler) getCreateStats(ctx *gostratum.StratumContext) *WorkStats {
+	key := statsKey(ctx)
+	state, _ := ctx.State.(*MiningState)
 	sh.statsLock.Lock()
 	defer sh.statsLock.Unlock() // InitWorkerCounters below can panic
-	var stats *WorkStats
-	found := false
-	if ctx.WorkerName != "" {
-		stats, found = sh.stats[ctx.WorkerName]
-	}
-	if !found { // no worker name, check by remote address
-		stats, found = sh.stats[ctx.RemoteAddr]
-		if found {
-			// no worker name, but remote addr is there
-			// so replacet the remote addr with the worker names
-			if ctx.WorkerName != "" {
-				delete(sh.stats, ctx.RemoteAddr)
-				stats.WorkerName = ctx.WorkerName
-				sh.stats[ctx.WorkerName] = stats
-			}
-		}
-	}
-	if !found { // legit doesn't exist, create it
-		stats = &WorkStats{}
-		stats.LastShare = time.Now()
-		stats.WorkerName = ctx.RemoteAddr
-		stats.StartTime = time.Now()
-		stats.RollingShares = make(map[int64]int64)
-		stats.RollingSharesDiff = make(map[int64]float64)
-		stats.RollingStaleShares = make(map[int64]int64)
-		stats.RollingInvalidShares = make(map[int64]int64)
-		sh.stats[ctx.RemoteAddr] = stats
-
-		// TODO: not sure this is the best place, nor whether we shouldn't be
-		// resetting on disconnect
+	stats, found := sh.stats[key]
+	if !found {
+		stats = &WorkStats{WorkerName: key, StartTime: time.Now()}
+		stats.LastShare.Store(time.Now().UnixNano())
+		sh.stats[key] = stats
 		InitWorkerCounters(ctx)
 	}
-
+	if ctx.RemoteApp != "" {
+		stats.MinerApp = ctx.RemoteApp
+	}
+	if state != nil {
+		if state.statKeys == nil {
+			state.statKeys = map[string]struct{}{}
+		}
+		if _, ok := state.statKeys[key]; !ok {
+			state.statKeys[key] = struct{}{}
+			stats.conns++
+		}
+	}
 	return stats
 }
 
-func (sh *shareHandler) removeStats(ctx *gostratum.StratumContext) {
+// releaseStats is called when a connection closes. A row is removed (when
+// asked to) only once the last connection feeding it has gone, so one rig
+// reconnecting no longer wipes the row it shares with others.
+func (sh *shareHandler) releaseStats(ctx *gostratum.StratumContext, remove bool) {
+	state, _ := ctx.State.(*MiningState)
 	sh.statsLock.Lock()
 	defer sh.statsLock.Unlock()
-
-	// Try to remove by workername first (if set), then by remote address.
-	// Delete both keys if present to be safe.
-	if ctx.WorkerName != "" {
-		if _, ok := sh.stats[ctx.WorkerName]; ok {
-			delete(sh.stats, ctx.WorkerName)
+	if state == nil {
+		return
+	}
+	for key := range state.statKeys {
+		if stats, ok := sh.stats[key]; ok {
+			stats.conns--
+			if stats.conns <= 0 && remove {
+				delete(sh.stats, key)
+			}
 		}
 	}
-	if ctx.RemoteAddr != "" {
-		if _, ok := sh.stats[ctx.RemoteAddr]; ok {
-			delete(sh.stats, ctx.RemoteAddr)
-		}
-	}
+	state.statKeys = nil
 }
 
-func (stats *WorkStats) updateRollingCounters(shareDiff float64, isStale bool, isInvalid bool) {
+// count records one share in the worker's row and in the totals. work is the
+// proven work in GH (0 when the share proved nothing).
+func (sh *shareHandler) count(stats *WorkStats, work float64, kind int) {
 	now := time.Now()
-	minuteKey := now.Unix() / 60 // minute timestamp
-
-	stats.rollingLock.Lock()
-	defer stats.rollingLock.Unlock()
-
-	if !isStale && !isInvalid {
-		stats.RollingShares[minuteKey]++
-		stats.RollingSharesDiff[minuteKey] += shareDiff
-	} else if isStale {
-		stats.RollingStaleShares[minuteKey]++
-	} else if isInvalid {
-		stats.RollingInvalidShares[minuteKey]++
-	}
-
-	// Clean up old entries (older than 24 hours, i.e., 1440 minutes)
-	cutoff := minuteKey - 1440
-	for k := range stats.RollingShares {
-		if k < cutoff {
-			delete(stats.RollingShares, k)
+	for _, s := range [...]*WorkStats{stats, &sh.overall} {
+		switch kind {
+		case shareValid:
+			s.SharesFound.Add(1)
+		case shareStale:
+			s.StaleShares.Add(1)
+		default:
+			s.InvalidShares.Add(1)
 		}
-	}
-	for k := range stats.RollingSharesDiff {
-		if k < cutoff {
-			delete(stats.RollingSharesDiff, k)
+		if work > 0 {
+			s.SharesDiff.Add(work)
 		}
+		s.roll.add(now, work, kind)
 	}
-	for k := range stats.RollingStaleShares {
-		if k < cutoff {
-			delete(stats.RollingStaleShares, k)
-		}
-	}
-	for k := range stats.RollingInvalidShares {
-		if k < cutoff {
-			delete(stats.RollingInvalidShares, k)
-		}
+	if kind == shareValid {
+		stats.LastShare.Store(now.UnixNano())
 	}
 }
 
 type submitInfo struct {
 	jobId    int64
 	block    *appmessage.RPCBlock
+	diff     *hoosatDiff
 	state    *MiningState
 	noncestr string
 	nonceVal uint64
@@ -227,6 +221,8 @@ func toBig(hash *externalapi.DomainHash) *big.Int {
 	return new(big.Int).SetBytes(buf)
 }
 
+var errJobMissing = fmt.Errorf("job does not exist. stale?")
+
 func validateSubmit(ctx *gostratum.StratumContext, event gostratum.JsonRpcEvent) (*submitInfo, error) {
 	if len(event.Params) < 4 {
 		RecordWorkerError(ctx.WalletAddr, ErrBadDataFromMiner)
@@ -243,10 +239,13 @@ func validateSubmit(ctx *gostratum.StratumContext, event gostratum.JsonRpcEvent)
 		return nil, errors.Wrap(err, "job id is not parsable as an number")
 	}
 	state := GetMiningState(ctx)
-	block, exists := state.GetJob(int(jobId))
+	block, diff, exists := state.getJobDiff(int(jobId))
 	if !exists {
 		RecordWorkerError(ctx.WalletAddr, ErrMissingJob)
-		return nil, fmt.Errorf("job does not exist. stale?")
+		return nil, errJobMissing
+	}
+	if diff == nil {
+		diff = state.currentDiff()
 	}
 	noncestr, ok := event.Params[2].(string)
 	if !ok {
@@ -268,6 +267,7 @@ func validateSubmit(ctx *gostratum.StratumContext, event gostratum.JsonRpcEvent)
 		jobId:    jobId,
 		state:    state,
 		block:    block,
+		diff:     diff,
 		noncestr: strings.Replace(noncestr, "0x", "", 1),
 		powHash:  powHash,
 	}, nil
@@ -282,160 +282,124 @@ var (
 // anything greater than this is considered a stale
 const workWindow = 8
 
-func (sh *shareHandler) checkStales(ctx *gostratum.StratumContext, si *submitInfo) error {
-	tip := sh.tipBlueScore
-	if si.block.Header.BlueScore > tip {
-		sh.tipBlueScore = si.block.Header.BlueScore
-		return nil // can't be stale
+func (sh *shareHandler) isStale(si *submitInfo) bool {
+	score := si.block.Header.BlueScore
+	for {
+		tip := sh.tipBlueScore.Load()
+		if score <= tip {
+			return tip-score > workWindow
+		}
+		if sh.tipBlueScore.CompareAndSwap(tip, score) {
+			return false // newest work seen so far: can't be stale
+		}
 	}
-	if tip-si.block.Header.BlueScore > workWindow {
-		RecordStaleShare(ctx)
-		return errors.Wrapf(ErrStaleShare, "blueScore %d vs %d", si.block.Header.BlueScore, tip)
-	}
-	return nil
 }
 
 func (sh *shareHandler) setSoloDiff(diff float64) {
-	sh.soloDiff = diff
+	sh.soloDiff.Store(diff)
 }
 
+// HandleSubmit checks one share. The share is checked against, and credited
+// at, the difficulty of the job it was mined on. Hashrate counts every share
+// with valid proof of work - including stale ones, which the miner really did
+// compute - so the figures here are comparable with what the miner reports.
 func (sh *shareHandler) HandleSubmit(ctx *gostratum.StratumContext, event gostratum.JsonRpcEvent, soloMining bool) error {
 	state := GetMiningState(ctx)
+	stats := sh.getCreateStats(ctx)
 	submitInfo, err := validateSubmit(ctx, event)
 	if err != nil {
-		if err.Error() == "job does not exist. stale?" {
+		if errors.Is(err, errJobMissing) {
+			sh.count(stats, 0, shareStale)
 			RecordStaleShare(ctx)
 			return ctx.ReplyStaleShare(event.Id)
 		}
+		sh.count(stats, 0, shareInvalid)
+		RecordInvalidShare(ctx)
 		return ctx.ReplyIncorrectData(event.Id)
 	}
 
-	// I have to ask why rdugan and brandon are modifying the miners nonce after submission.
-	// I've been idiot for not commenting this gem out.
-	// add extranonce to noncestr if enabled and submitted nonce is shorter than
-	// expected (16 - <extranonce length> characters)
-	// if ctx.Extranonce != "" {
-	// 	extranonce2Len := 16 - len(ctx.Extranonce)
-	// 	if len(submitInfo.noncestr) <= extranonce2Len {
-	// 		submitInfo.noncestr = ctx.Extranonce + fmt.Sprintf("%0*s", extranonce2Len, submitInfo.noncestr)
-	// 	}
-	// }
-
-	//ctx.Logger.Debug(submitInfo.block.Header.BlueScore, " submit ", submitInfo.noncestr)
-	if state.useBigJob {
-		submitInfo.nonceVal, err = strconv.ParseUint(submitInfo.noncestr, 16, 64)
-		if err != nil {
-			RecordWorkerError(ctx.WalletAddr, ErrBadDataFromMiner)
-			return errors.Wrap(err, "failed parsing noncestr")
-		}
-	} else {
-		submitInfo.nonceVal, err = strconv.ParseUint(submitInfo.noncestr, 16, 64)
-		if err != nil {
-			RecordWorkerError(ctx.WalletAddr, ErrBadDataFromMiner)
-			return errors.Wrap(err, "failed parsing noncestr")
-		}
-	}
-	stats := sh.getCreateStats(ctx)
-	if err := sh.checkStales(ctx, submitInfo); err != nil {
-		// remove job since it is bad job, so the job won't be reused for submit.
-		state := GetMiningState(ctx)
-		state.RemoveJob(int(submitInfo.jobId))
-		if errors.Is(err, ErrStaleShare) {
-			stats.StaleShares.Add(1)
-			stats.updateRollingCounters(0, true, false)
-			sh.overall.StaleShares.Add(1)
-			sh.overall.updateRollingCounters(0, true, false)
-			RecordStaleShare(ctx)
-			return ctx.ReplyStaleShare(event.Id)
-		}
-		// unknown error somehow
-		ctx.Logger.Error("unknown error during check stales")
+	submitInfo.nonceVal, err = strconv.ParseUint(submitInfo.noncestr, 16, 64)
+	if err != nil || submitInfo.diff == nil {
+		RecordWorkerError(ctx.WalletAddr, ErrBadDataFromMiner)
+		sh.count(stats, 0, shareInvalid)
 		RecordInvalidShare(ctx)
-		return ctx.ReplyBadShare(event.Id)
+		return ctx.ReplyIncorrectData(event.Id)
+	}
+	if !state.markNonce(int(submitInfo.jobId), submitInfo.nonceVal) {
+		sh.count(stats, 0, shareInvalid)
+		RecordDupeShare(ctx)
+		return ctx.ReplyDupeShare(event.Id)
 	}
 
-	// jsonHeader, err := json.MarshalIndent(submitInfo.block, "", "\t")
-	// if err != nil {
-	// 	return fmt.Errorf("failed to marshal submitted block: %+v", err)
-	// }
-	// fmt.Printf("Block: %s\n", jsonHeader)
 	converted, err := appmessage.RPCBlockToDomainBlock(submitInfo.block, submitInfo.powHash.String())
 	if err != nil {
+		sh.count(stats, 0, shareInvalid)
 		RecordInvalidShare(ctx)
 		return ctx.ReplyIncorrectData(event.Id)
 	}
 	mutableHeader := converted.Header.ToMutable()
 	mutableHeader.SetNonce(submitInfo.nonceVal)
 	powState := pow.NewState(mutableHeader)
-	// fmt.Printf("Block version: %d\n", powState.BlockVersion)
-	// fmt.Printf("Block prevHeader: %s\n", powState.PrevHeader.String())
 	recalculatedPowNum, _ := powState.CalculateProofOfWorkValue()
 	submittedPowNum := toBig(submitInfo.powHash)
 
-	// The block hash must be less or equal than the claimed target.
-	//fmt.Printf("%s\r\n", submittedPowNum)
-	//fmt.Printf("%s\r\n", recalculatedPowNum)
-	if submittedPowNum.Cmp(recalculatedPowNum) == 0 {
-		if recalculatedPowNum.Cmp(&powState.Target) <= 0 {
-			if err := sh.submit(ctx, converted, submitInfo, event.Id); err != nil {
-				if strings.Contains(err.Error(), "ErrDuplicateBlock") {
-					ctx.Logger.Warn("block rejected, duplicate")
-					stats.StaleShares.Add(1)
-					sh.overall.StaleShares.Add(1)
-					RecordDupeShare(ctx)
-					return ctx.ReplyDupeShare(event.Id)
-				} else if strings.Contains(err.Error(), "ErrInvalidPoW") {
-					ctx.Logger.Warn("block rejected, incorred pow")
-					stats.StaleShares.Add(1)
-					stats.updateRollingCounters(0, true, false) // treating as stale for rolling
-					sh.overall.InvalidShares.Add(1)
-					sh.overall.updateRollingCounters(0, false, true)
-					RecordInvalidShare(ctx)
-					return ctx.ReplyIncorrectPow(event.Id)
-				} else {
-					ctx.Logger.Warn("block rejected, unknown issue", zap.Error(err))
-					stats.InvalidShares.Add(1)
-					stats.updateRollingCounters(0, false, true)
-					sh.overall.InvalidShares.Add(1)
-					sh.overall.updateRollingCounters(0, false, true)
-					RecordInvalidShare(ctx)
-					return ctx.ReplyBadShare(event.Id)
-				}
-			}
-		} else if recalculatedPowNum.Cmp(state.stratumDiff.targetValue) >= 0 {
-			if soloMining {
-				ctx.Logger.Warn("weak block")
-			} else {
-				ctx.Logger.Warn("weak share")
-			}
-			stats.InvalidShares.Add(1)
-			stats.updateRollingCounters(0, false, true)
-			sh.overall.InvalidShares.Add(1)
-			sh.overall.updateRollingCounters(0, false, true)
-			RecordWeakShare(ctx)
-			return ctx.ReplyLowDiffShare(event.Id)
-		}
-	} else {
-		stats.InvalidShares.Add(1)
-		stats.updateRollingCounters(0, false, true)
-		sh.overall.InvalidShares.Add(1)
-		sh.overall.updateRollingCounters(0, false, true)
+	if submittedPowNum.Cmp(recalculatedPowNum) != 0 {
+		sh.count(stats, 0, shareInvalid)
 		RecordInvalidShare(ctx)
 		return ctx.ReplyIncorrectPow(event.Id)
 	}
+	isBlock := recalculatedPowNum.Cmp(&powState.Target) <= 0
+	if !isBlock && recalculatedPowNum.Cmp(submitInfo.diff.targetValue) > 0 {
+		sh.count(stats, 0, shareInvalid)
+		RecordWeakShare(ctx)
+		return ctx.ReplyLowDiffShare(event.Id)
+	}
 
-	stats.SharesFound.Add(1)
-	stats.SharesDiff.Add(state.stratumDiff.hashValue)
-	stats.LastShare = time.Now()
-	stats.updateRollingCounters(state.stratumDiff.hashValue, false, false)
-	sh.overall.SharesFound.Add(1)
-	sh.overall.updateRollingCounters(state.stratumDiff.hashValue, false, false)
-	RecordShareFound(ctx, state.stratumDiff.hashValue)
-	stats.BlocksFound.Add(1)
-	sh.overall.BlocksFound.Add(1)
-	RecordBlockFound(ctx, converted.Header.Nonce(), converted.Header.BlueScore(), consensushashing.BlockHash(converted).String())
-	ctx.ReplySuccess(event.Id)
-	return nil
+	// From here on the proof of work is real: the miner did the work.
+	work := submitInfo.diff.hashValue
+
+	if sh.isStale(submitInfo) {
+		sh.count(stats, work, shareStale)
+		state.tuneRecord(work)
+		RecordStaleShare(ctx)
+		return ctx.ReplyStaleShare(event.Id)
+	}
+
+	// one block per job, as before; further finds on it are ordinary shares
+	if isBlock && state.spendJob(int(submitInfo.jobId)) {
+		if err := sh.submit(ctx, converted, submitInfo, event.Id); err != nil {
+			if strings.Contains(err.Error(), "ErrDuplicateBlock") {
+				ctx.Logger.Warn("block rejected, duplicate")
+				sh.count(stats, work, shareStale)
+				state.tuneRecord(work)
+				RecordDupeShare(ctx)
+				return ctx.ReplyDupeShare(event.Id)
+			} else if strings.Contains(err.Error(), "ErrInvalidPoW") {
+				ctx.Logger.Warn("block rejected, incorrect pow")
+				sh.count(stats, 0, shareInvalid)
+				RecordInvalidShare(ctx)
+				return ctx.ReplyIncorrectPow(event.Id)
+			}
+			ctx.Logger.Warn("block rejected, unknown issue", zap.Error(err))
+			sh.count(stats, 0, shareInvalid)
+			RecordInvalidShare(ctx)
+			return ctx.ReplyBadShare(event.Id)
+		}
+		hash := consensushashing.BlockHash(converted).String()
+		stats.BlocksFound.Add(1)
+		sh.overall.BlocksFound.Add(1)
+		RecordBlockFound(ctx, submitInfo.nonceVal, converted.Header.BlueScore(), hash)
+		ctx.Logger.Info("block found", zap.Uint64("bluescore", converted.Header.BlueScore()), zap.String("hash", hash))
+		if sh.onBlock != nil {
+			sh.onBlock(BlockEvent{Worker: stats.WorkerName, Miner: ctx.RemoteApp,
+				BlueScore: converted.Header.BlueScore(), Hash: hash, Time: time.Now()})
+		}
+	}
+
+	sh.count(stats, work, shareValid)
+	state.tuneRecord(work)
+	RecordShareFound(ctx, work)
+	return ctx.ReplySuccess(event.Id)
 }
 
 func (sh *shareHandler) submit(ctx *gostratum.StratumContext,
@@ -445,11 +409,15 @@ func (sh *shareHandler) submit(ctx *gostratum.StratumContext,
 	// Optionally refuse to submit blocks when the node is not synced.
 	// When mine_when_not_synced is true, we still attempt submission (the node
 	// will ultimately accept/reject based on its own view of the DAG).
-	info, err := sh.hoosat.GetInfo()
-	if err != nil {
-		ctx.Logger.Warn("failed to fetch node sync state before submit; attempting submit anyway", zap.Error(err))
-	} else if !info.IsSynced && !sh.mineWhenNotSynced {
+	if sh.isSynced != nil && !sh.isSynced() && !sh.cfg().MineWhenNotSynced {
 		return errors.New("node is not synced; refusing to submit block")
+	}
+	if sh.nodes == nil {
+		return errNoNode
+	}
+	node, err := sh.nodes.client()
+	if err != nil {
+		return err
 	}
 	mutable := block.Header.ToMutable()
 	mutable.SetNonce(submitInfo.nonceVal)
@@ -457,8 +425,7 @@ func (sh *shareHandler) submit(ctx *gostratum.StratumContext,
 		Header:       mutable.ToImmutable(),
 		Transactions: block.Transactions,
 	}
-	state := GetMiningState(ctx)
-	_, err = sh.hoosat.SubmitBlock(block, submitInfo.powHash.String())
+	_, err = node.SubmitBlock(block, submitInfo.powHash.String())
 	if err == nil && sh.invalidateGBTCache != nil {
 		sh.invalidateGBTCache() // We solved a block - clear the cache
 	}
@@ -467,70 +434,106 @@ func (sh *shareHandler) submit(ctx *gostratum.StratumContext,
 		go sh.onBlockSolved() // Immediately push new jobs to miners without waiting for node notification
 	}
 
-	state.RemoveJob(int(submitInfo.jobId))
 	return err
 }
 
+// WorkerRow is one line of the stats table.
+type WorkerRow struct {
+	Name      string
+	Miner     string
+	Diff      float64
+	Rate5m    float64 // GH/s
+	Rate1h    float64
+	Rate24h   float64
+	Accepted  int64
+	Stale     int64
+	Invalid   int64
+	Blocks    int64
+	Conns     int
+	Uptime    time.Duration
+	LastShare time.Duration
+}
+
+// StalePct is the share of submitted shares that arrived too late.
+func (r WorkerRow) StalePct() float64 {
+	total := r.Accepted + r.Stale + r.Invalid
+	if total == 0 {
+		return 0
+	}
+	return 100 * float64(r.Stale) / float64(total)
+}
+
+// Snapshot is everything the stats display shows.
+type Snapshot struct {
+	Rows        []WorkerRow
+	Total       WorkerRow
+	NetHashrate float64 // H/s
+	NetDiff     float64
+	Rolling     bool
+}
+
+func (sh *shareHandler) row(v *WorkStats, now time.Time, rollingCounts bool) WorkerRow {
+	r := WorkerRow{
+		Name:    v.WorkerName,
+		Miner:   v.MinerApp,
+		Diff:    v.Diff.Load(),
+		Rate5m:  v.roll.rate(now, 5*time.Minute, v.StartTime),
+		Rate1h:  v.roll.rate(now, time.Hour, v.StartTime),
+		Rate24h: v.roll.rate(now, 24*time.Hour, v.StartTime),
+		Blocks:  v.BlocksFound.Load(),
+		Conns:   v.conns,
+		Uptime:  now.Sub(v.StartTime).Round(time.Second),
+	}
+	if last := v.LastShare.Load(); last != 0 {
+		r.LastShare = now.Sub(time.Unix(0, last)).Round(time.Second)
+	}
+	if rollingCounts {
+		s := v.roll.sum(now, 24*time.Hour)
+		r.Accepted, r.Stale, r.Invalid = s.valid, s.stale, s.invalid
+	} else {
+		r.Accepted, r.Stale, r.Invalid = v.SharesFound.Load(), v.StaleShares.Load(), v.InvalidShares.Load()
+	}
+	return r
+}
+
+func (sh *shareHandler) snapshot() Snapshot {
+	now := time.Now()
+	rollingCounts := sh.cfg().RollingStats
+	snap := Snapshot{NetDiff: sh.soloDiff.Load(), Rolling: rollingCounts}
+	sh.statsLock.Lock()
+	for _, v := range sh.stats {
+		snap.Rows = append(snap.Rows, sh.row(v, now, rollingCounts))
+	}
+	sh.statsLock.Unlock()
+	sort.Slice(snap.Rows, func(i, j int) bool { return snap.Rows[i].Name < snap.Rows[j].Name })
+
+	snap.Total = sh.row(&sh.overall, now, rollingCounts)
+	snap.Total.Name = "total"
+	// the rate columns of the total are the sum of the rows, so they add up on screen
+	snap.Total.Rate5m, snap.Total.Rate1h, snap.Total.Rate24h = 0, 0, 0
+	for _, r := range snap.Rows {
+		snap.Total.Rate5m += r.Rate5m
+		snap.Total.Rate1h += r.Rate1h
+		snap.Total.Rate24h += r.Rate24h
+		snap.Total.Conns += r.Conns
+	}
+	if sh.netHashrate != nil {
+		snap.NetHashrate = sh.netHashrate()
+	}
+	if snap.NetHashrate == 0 {
+		snap.NetHashrate = DiffToHash(snap.NetDiff) * bps * 1e9
+	}
+	return snap
+}
+
 func (sh *shareHandler) startStatsThread() error {
-	start := time.Now()
 	for {
-		// console formatting is terrible. Good luck whever touches anything
 		time.Sleep(10 * time.Second)
-		sh.statsLock.Lock()
-		str := "\n========================================================================================================================\n"
-		str += "  worker name   |       hashrate |    1h hashrate |   24h hashrate |    acc/stl/inv |       blocks |      uptime \n"
-		str += "------------------------------------------------------------------------------------------------------------------------\n"
-		var lines []string
-		totalRate := float64(0)
-		totalOneHourRate := float64(0)
-		totalRollingRate := float64(0)
-		for _, v := range sh.stats {
-			var rate float64
-
-			rate = GetAverageHashrateGHs(v)
-			var oneHourRate float64
-			oneHourRate = GetOneHourAverageHashrateGHs(v)
-			var ratioStr string
-			var rollingRate float64
-			rollingRate = GetRollingAverageHashrateGHs(v)
-			if sh.rollingStats {
-				validShares, staleShares, invalidShares := GetRollingShares(v)
-				ratioStr = fmt.Sprintf("%d/%d/%d", validShares, staleShares, invalidShares)
-			} else {
-				ratioStr = fmt.Sprintf("%d/%d/%d", v.SharesFound.Load(), v.StaleShares.Load(), v.InvalidShares.Load())
-			}
-
-			totalRate += rate
-			totalOneHourRate += oneHourRate
-			totalRollingRate += rollingRate
-			rateStr := stringifyHashrate(rate)
-			oneHourRateStr := stringifyHashrate(oneHourRate)
-			rollingRateStr := stringifyHashrate(rollingRate)
-			lines = append(lines, fmt.Sprintf(" %-15s| %14.14s | %14.14s | %14.14s | %14.14s | %12d | %11s",
-				v.WorkerName, rateStr, oneHourRateStr, rollingRateStr, ratioStr, v.BlocksFound.Load(), time.Since(v.StartTime).Round(time.Second)))
+		cfg := sh.cfg()
+		if !cfg.PrintStats {
+			continue
 		}
-		sort.Strings(lines)
-		str += strings.Join(lines, "\n")
-		rateStr := stringifyHashrate(totalRate)
-		totalOneHourRateStr := stringifyHashrate(totalOneHourRate)
-		totalRollingRateStr := stringifyHashrate(totalRollingRate)
-		var ratioStr string
-		if sh.rollingStats {
-			validShares, staleShares, invalidShares := GetRollingShares(&sh.overall)
-			ratioStr = fmt.Sprintf("%d/%d/%d", validShares, staleShares, invalidShares)
-		} else {
-			ratioStr = fmt.Sprintf("%d/%d/%d", sh.overall.SharesFound.Load(), sh.overall.StaleShares.Load(), sh.overall.InvalidShares.Load())
-		}
-
-		str += "\n------------------------------------------------------------------------------------------------------------------------\n"
-		str += fmt.Sprintf("                | %14.14s | %14.14s | %14.14s | %14.14s | %12d | %11s",
-			rateStr, totalOneHourRateStr, totalRollingRateStr, ratioStr, sh.overall.BlocksFound.Load(), time.Since(start).Round(time.Second))
-		str += "\n------------------------------------------------------------------------------------------------------------------------\n"
-		str += " Est. Network Hashrate: " + stringifyHashrate(DiffToHash(sh.soloDiff)*bps) + "\n"
-		str += " Mining difficulty:     " + fmt.Sprintf("%f", sh.soloDiff)
-		str += "\n========================================================================================== htn_bridge_" + version + " ===========\n"
-		sh.statsLock.Unlock()
-		log.Println(str)
+		sh.logger.Info("\n" + strings.Join(renderStatsTable(sh.snapshot(), 118, 0, false), "\n"))
 	}
 }
 
@@ -538,239 +541,20 @@ func GetAverageHashrateGHs(stats *WorkStats) float64 {
 	return stats.SharesDiff.Load() / time.Since(stats.StartTime).Seconds()
 }
 
-func GetRollingAverageHashrateGHs(stats *WorkStats) float64 {
-	stats.rollingLock.Lock()
-	defer stats.rollingLock.Unlock()
-
-	now := time.Now()
-	minuteKey := now.Unix() / 60
-	totalDiff := float64(0)
-
-	// Sum up the last 1440 minutes (24 hours)
-	for i := 0; i < 1440; i++ {
-		key := minuteKey - int64(i)
-		if diff, exists := stats.RollingSharesDiff[key]; exists {
-			totalDiff += diff
-		}
-	}
-
-	if totalDiff == 0 {
-		return 0
-	}
-
-	// Average over 86400 seconds (24 hours)
-	return totalDiff / 86400
-}
-
-func GetOneHourAverageHashrateGHs(stats *WorkStats) float64 {
-	stats.rollingLock.Lock()
-	defer stats.rollingLock.Unlock()
-
-	now := time.Now()
-	minuteKey := now.Unix() / 60
-	totalDiff := float64(0)
-
-	// Sum up the last 60 minutes
-	for i := 0; i < 60; i++ {
-		key := minuteKey - int64(i)
-		if diff, exists := stats.RollingSharesDiff[key]; exists {
-			totalDiff += diff
-		}
-	}
-
-	// Average over 3600 seconds
-	return totalDiff / 3600
-}
-
-func GetRollingShares(stats *WorkStats) (valid int64, stale int64, invalid int64) {
-	stats.rollingLock.Lock()
-	defer stats.rollingLock.Unlock()
-
-	now := time.Now()
-	minuteKey := now.Unix() / 60
-
-	// Sum up the last 1440 minutes (24 hours)
-	for i := 0; i < 1440; i++ {
-		key := minuteKey - int64(i)
-		if shares, exists := stats.RollingShares[key]; exists {
-			valid += shares
-		}
-		if staleShares, exists := stats.RollingStaleShares[key]; exists {
-			stale += staleShares
-		}
-		if invalidShares, exists := stats.RollingInvalidShares[key]; exists {
-			invalid += invalidShares
-		}
-	}
-
-	return valid, stale, invalid
-}
-
+// stringifyHashrate formats a rate given in GH/s.
 func stringifyHashrate(ghs float64) string {
-	unitStrings := [...]string{"", "K", "M", "G", "T", "P", "E", "Z", "Y"}
-	var unit string
-	var hr float64
-
-	if ghs*1000000 < 1 {
-		hr = ghs * 1000 * 1000 * 1000
-		unit = unitStrings[0]
-	} else if ghs*1000 < 1 {
-		hr = ghs * 1000 * 1000
-		unit = unitStrings[1]
-	} else if ghs < 1 {
-		hr = ghs * 1000
-		unit = unitStrings[2]
-	} else if ghs < 1000 {
-		hr = ghs
-		unit = unitStrings[3]
-	} else {
-		for i, u := range unitStrings[4:] {
-			hr = ghs / (float64(i) * 1000)
-			if hr < 1000 {
-				break
-			}
-			unit = u
-		}
+	units := [...]string{"H/s", "KH/s", "MH/s", "GH/s", "TH/s", "PH/s", "EH/s"}
+	hr := ghs * 1e9
+	if hr < 0 || hr != hr {
+		hr = 0
 	}
-
-	formatted := fmt.Sprintf("%0.2f", hr)
-	formatted = strings.Replace(formatted, ".", ",", 1)
-
-	return fmt.Sprintf("%s%sH/s", formatted, unit)
-}
-
-func (sh *shareHandler) startVardiffThread(expectedShareRate uint, logStats bool) error {
-	// 15 shares/min allows a ~95% confidence assumption of:
-	//   < 100% variation after 1m
-	//   < 50% variation after 3m
-	//   < 25% variation after 10m
-	//   < 15% variation after 30m
-	//   < 10% variation after 1h
-	//   < 5% variation after 4h
-	var windows = [...]uint{1, 3, 10, 30, 60, 240, 0}
-	var tolerances = [...]float64{1, 0.5, 0.25, 0.15, 0.1, 0.05, 0.05}
-
-	for {
-		time.Sleep(varDiffThreadSleep * time.Second)
-
-		// don't like locking entire stats struct - risk should be negligible
-		// if mutex is ultimately needed, should move to one per client
-		// sh.statsLock.Lock()
-
-		stats := "\n=== vardiff ===================================================================\n\n"
-		stats += "  worker name  |    diff     |  window  |  elapsed   |    shares   |   rate    \n"
-		stats += "-------------------------------------------------------------------------------\n"
-
-		var statsLines []string
-		var toleranceErrs []string
-
-		for _, v := range sh.stats {
-			if v.VarDiffStartTime.IsZero() {
-				// no vardiff sent to client
-				continue
-			}
-
-			worker := v.WorkerName
-			diff := v.MinDiff.Load()
-			shares := v.VarDiffSharesFound.Load()
-			duration := time.Since(v.VarDiffStartTime).Minutes()
-			shareRate := float64(shares) / duration
-			shareRateRatio := shareRate / float64(expectedShareRate)
-			window := windows[v.VarDiffWindow]
-			tolerance := tolerances[v.VarDiffWindow]
-
-			statsLines = append(statsLines, fmt.Sprintf(" %-14s| %11.2f | %8d | %10.2f | %11d | %9.2f", worker, diff, window, duration, shares, shareRate))
-
-			// check final stage first, as this is where majority of time spent
-			if window == 0 {
-				if math.Abs(1-shareRateRatio) >= tolerance {
-					// final stage submission rate OOB
-					toleranceErrs = append(toleranceErrs, fmt.Sprintf("%s final share rate (%f) exceeded tolerance (+/- %d%%)", worker, shareRate, int(tolerance*100)))
-					updateVarDiff(v, diff*shareRateRatio)
-				}
-				continue
-			}
-
-			// check all previously cleared windows
-			i := 1
-			for i < v.VarDiffWindow {
-				if math.Abs(1-shareRateRatio) >= tolerances[i] {
-					// breached tolerance of previously cleared window
-					toleranceErrs = append(toleranceErrs, fmt.Sprintf("%s share rate (%f) exceeded tolerance (+/- %d%%) for %dm window", worker, shareRate, int(tolerances[i]*100), windows[i]))
-					updateVarDiff(v, diff*shareRateRatio)
-					break
-				}
-				i++
-			}
-			if i < v.VarDiffWindow {
-				// should only happen if we broke previous loop
-				continue
-			}
-
-			// check for current window max exception
-			if float64(shares) >= float64(window*expectedShareRate)*(1+tolerance) {
-				// submission rate > window max
-				toleranceErrs = append(toleranceErrs, fmt.Sprintf("%s share rate (%f) exceeded upper tolerance (+ %d%%) for %dm window", worker, shareRate, int(tolerance*100), window))
-				updateVarDiff(v, diff*shareRateRatio)
-				continue
-			}
-
-			// check whether we've exceeded window length
-			if duration >= float64(window) {
-				// check for current window min exception
-				if float64(shares) <= float64(window*expectedShareRate)*(1-tolerance) {
-					// submission rate < window min
-					toleranceErrs = append(toleranceErrs, fmt.Sprintf("%s share rate (%f) exceeded lower tolerance (- %d%%) for %dm window", worker, shareRate, int(tolerance*100), window))
-					updateVarDiff(v, diff*math.Max(shareRateRatio, 0.1))
-					continue
-				}
-
-				v.VarDiffWindow++
-			}
-		}
-		sort.Strings(statsLines)
-		stats += strings.Join(statsLines, "\n")
-		stats += "\n\n======================================================== htn_bridge_" + version + " ===\n"
-		stats += strings.Join(toleranceErrs, "\n")
-		if logStats {
-			log.Println(stats)
-		}
-
-		// sh.statsLock.Unlock()
+	i := 0
+	for hr >= 1000 && i < len(units)-1 {
+		hr /= 1000
+		i++
 	}
-}
-
-// update vardiff with new mindiff, reset counters, and disable tracker until
-// client handler restarts it while sending diff on next block
-func updateVarDiff(stats *WorkStats, minDiff float64) float64 {
-	stats.VarDiffStartTime = time.Time{}
-	stats.VarDiffWindow = 0
-	previousMinDiff := stats.MinDiff.Load()
-	stats.MinDiff.Store(minDiff)
-	return previousMinDiff
-}
-
-// (re)start vardiff tracker
-func startVarDiff(stats *WorkStats) {
-	if stats.VarDiffStartTime.IsZero() {
-		stats.VarDiffSharesFound.Store(0)
-		stats.VarDiffStartTime = time.Now()
+	if hr == 0 {
+		return "0 " + units[0]
 	}
-}
-
-func (sh *shareHandler) startClientVardiff(ctx *gostratum.StratumContext) {
-	stats := sh.getCreateStats(ctx)
-	startVarDiff(stats)
-}
-
-func (sh *shareHandler) getClientVardiff(ctx *gostratum.StratumContext) float64 {
-	stats := sh.getCreateStats(ctx)
-	return stats.MinDiff.Load()
-}
-
-func (sh *shareHandler) setClientVardiff(ctx *gostratum.StratumContext, minDiff float64) float64 {
-	stats := sh.getCreateStats(ctx)
-	previousMinDiff := updateVarDiff(stats, math.Max(minDiff, 0.00001))
-	startVarDiff(stats)
-	return previousMinDiff
+	return fmt.Sprintf("%.2f %s", hr, units[i])
 }
