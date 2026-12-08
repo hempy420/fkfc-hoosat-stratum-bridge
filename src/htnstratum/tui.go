@@ -279,8 +279,8 @@ var settingItems = []settingItem{
 			return nil
 		}},
 	{label: "Solo difficulty (blocks only)", level: 1,
-		about:   "On: rigs only report results good enough to be a block, so the bridge sees almost nothing in between and cannot show hashrates. Off: rigs also report smaller results (shares), which is what the hashrate numbers come from. Blocks are found and sent to the node exactly the same either way.",
-		matters: "Does not change what you earn. Leave it off so you can see your hashrates.",
+		about:   "On: rigs only report results good enough to be a block, so the bridge hears from each rig far less often and the hashrate numbers jump about and take longer to settle. Off: rigs also report smaller results (shares), which is what the hashrate numbers come from. Blocks are found and sent to the node exactly the same either way.",
+		matters: "Does not change what you earn. Off gives steadier hashrate numbers.",
 		get:     func(c BridgeConfig) string { return onOff(c.SoloMining) },
 		toggle:  func(c *BridgeConfig) { c.SoloMining = !c.SoloMining }},
 	{label: "Main node", level: 0,
