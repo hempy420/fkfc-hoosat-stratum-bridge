@@ -6,9 +6,9 @@ A fork of the official [Hoosat stratum bridge](https://github.com/HoosatNetwork/
 
 Questions, help and news: join the [FKFC Discord](https://discord.gg/ShtDCPuHDX).
 
-**Last updated:** 2026-12-08 23:15 NZDT (v0.1.0)
+**Last updated:** 2026-12-08 23:45 NZDT (v0.1.1)
 
-> v0.1.0 is the first release. Run it beside your current bridge on another port before you switch your rigs over.
+> v0.1.x is the first release series. Run it beside your current bridge on another port before you switch your rigs over.
 
 ## What you get
 

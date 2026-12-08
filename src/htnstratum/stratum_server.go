@@ -18,7 +18,7 @@ import (
 
 const bridgeName = "fkfc-bridge"
 const bridgeTitle = "FKFC Hoosat Stratum Bridge"
-const version = "0.1.0"
+const version = "0.1.1"
 const upstreamVersion = "htn-stratum-bridge v1.9.0"
 const minBlockWaitTime = 100 * time.Millisecond
 
