@@ -3,6 +3,7 @@ package htnstratum
 import (
 	"fmt"
 	"strings"
+	"time"
 )
 
 // The owl. Three wing positions, all the same size.
@@ -37,8 +38,10 @@ var owlUp = []string{
 }
 
 const (
-	owlFPS      = 8
-	owlSeconds  = 7
+	owlFPS     = 8
+	owlSeconds = 7
+	// owlCooldown: least time from one automatic owl to the next (O ignores it).
+	owlCooldown = 60 * time.Second
 	owlBoxWidth = 56
 )
 
