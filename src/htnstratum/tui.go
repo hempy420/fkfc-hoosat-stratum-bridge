@@ -197,11 +197,45 @@ func renderStatsTable(snap Snapshot, width, maxRows int, color bool) []string {
 
 type settingItem struct {
 	label   string
-	help    string
+	about   string // what it does, in plain words (wrapped on screen)
+	matters string // how much it matters, one sentence
+	level   int    // settingImportant, settingSometimes or settingDisplay
 	restart bool
 	get     func(c BridgeConfig) string
 	toggle  func(c *BridgeConfig)                 // for on/off items
 	set     func(c *BridgeConfig, s string) error // for typed items
+}
+
+const (
+	settingImportant = iota // changes whether or how well you mine
+	settingSometimes        // changes readings or load, not earnings
+	settingDisplay          // the screen or log only
+)
+
+var levelStyle = map[int]string{settingImportant: "1;31", settingSometimes: "1;33", settingDisplay: "32"}
+
+// wrapText breaks s into lines of at most w columns, at spaces.
+func wrapText(s string, w int) []string {
+	if w < 20 {
+		w = 20
+	}
+	var out []string
+	cur := ""
+	for _, word := range strings.Fields(s) {
+		if cur != "" && len(cur)+1+len(word) > w {
+			out = append(out, cur)
+			cur = word
+			continue
+		}
+		if cur != "" {
+			cur += " "
+		}
+		cur += word
+	}
+	if cur != "" {
+		out = append(out, cur)
+	}
+	return out
 }
 
 func onOff(b bool) string {
@@ -212,14 +246,18 @@ func onOff(b bool) string {
 }
 
 var settingItems = []settingItem{
-	{label: "Auto-tune share difficulty", help: "The bridge picks each miner's share difficulty for you.",
-		get: func(c BridgeConfig) string { return onOff(c.AutoTune || c.VarDiff) },
+	{label: "Auto-tune share difficulty", level: 1,
+		about:   "Your rigs report their work to the bridge as 'shares'. The share difficulty decides how much work goes into each one. With auto-tune on, the bridge sets this for every rig by itself, so a phone and a big rig both report at a sensible rate. It never goes higher than the network difficulty, so no block is ever missed because of it. Off: every rig uses the 'Starting share difficulty' below and keeps it.",
+		matters: "Only affects the hashrate readings, not what you earn. Leave it on.",
+		get:     func(c BridgeConfig) string { return onOff(c.AutoTune || c.VarDiff) },
 		toggle: func(c *BridgeConfig) {
 			on := !(c.AutoTune || c.VarDiff)
 			c.AutoTune, c.VarDiff = on, false
 		}},
-	{label: "Shares per minute to aim for", help: "Per miner. More = steadier hashrate reading, more bridge CPU. 10-30 is sensible.",
-		get: func(c BridgeConfig) string { return strconv.Itoa(int(c.SharesPerMin)) },
+	{label: "Shares per minute to aim for", level: 1,
+		about:   "How often each rig reports in, when auto-tune is on. The bridge works out a rig's hashrate by counting its shares, like timing a runner by counting laps: more shares give steadier, more accurate numbers sooner. Each share costs the bridge a little work (about 40 microseconds), so even a few hundred a minute is no load. A rig with a big share of the network may not be able to go lower than about 20, because each share is already a full block try.",
+		matters: "Only affects how smooth the hashrate numbers are, not what you earn. 20-60 is good.",
+		get:     func(c BridgeConfig) string { return strconv.Itoa(int(c.SharesPerMin)) },
 		set: func(c *BridgeConfig, s string) error {
 			n, err := strconv.Atoi(s)
 			if err != nil || n < 1 || n > 600 {
@@ -228,8 +266,10 @@ var settingItems = []settingItem{
 			c.SharesPerMin = uint(n)
 			return nil
 		}},
-	{label: "Starting share difficulty", help: "What a miner gets when it connects (and keeps, with auto-tune off).",
-		get: func(c BridgeConfig) string { return formatDiff(c.MinShareDiff) },
+	{label: "Starting share difficulty", level: 1,
+		about:   "The share difficulty a rig gets the moment it connects. With auto-tune on, the bridge replaces it within a minute or two, so it hardly matters. With auto-tune off, every rig keeps this for good: too low and fast rigs flood the bridge, too high and slow rigs show no hashrate. Difficulty 1 = about 4.29 GH of work per share.",
+		matters: "Hardly matters with auto-tune on. Leave it at 0.02.",
+		get:     func(c BridgeConfig) string { return formatDiff(c.MinShareDiff) },
 		set: func(c *BridgeConfig, s string) error {
 			f, err := strconv.ParseFloat(s, 64)
 			if err != nil || f < tuneMinDiff || f > 1e9 {
@@ -238,11 +278,15 @@ var settingItems = []settingItem{
 			c.MinShareDiff = f
 			return nil
 		}},
-	{label: "Solo difficulty (blocks only)", help: "Miners report blocks only. Hashrate readings stop working; blocks are submitted either way.",
-		get:    func(c BridgeConfig) string { return onOff(c.SoloMining) },
-		toggle: func(c *BridgeConfig) { c.SoloMining = !c.SoloMining }},
-	{label: "Main node", help: "host:port of the HTND node to mine on.",
-		get: func(c BridgeConfig) string { return c.RPCServer },
+	{label: "Solo difficulty (blocks only)", level: 1,
+		about:   "On: rigs only report results good enough to be a block, so the bridge hears from each rig far less often and the hashrate numbers jump about and take longer to settle. Off: rigs also report smaller results (shares), which is what the hashrate numbers come from. Blocks are found and sent to the node exactly the same either way.",
+		matters: "Does not change what you earn. Off gives steadier hashrate numbers.",
+		get:     func(c BridgeConfig) string { return onOff(c.SoloMining) },
+		toggle:  func(c *BridgeConfig) { c.SoloMining = !c.SoloMining }},
+	{label: "Main node", level: 0,
+		about:   "The Hoosat node (HTND) the bridge gets work from and sends your blocks to, as address:port (usually port 42420). If it is wrong or down, and there is no working backup node, your rigs sit idle.",
+		matters: "Important. Your rigs only mine while this (or a backup) is working and synced.",
+		get:     func(c BridgeConfig) string { return c.RPCServer },
 		set: func(c *BridgeConfig, s string) error {
 			if !strings.Contains(s, ":") {
 				return fmt.Errorf("enter host:port, for example 192.168.1.10:42420")
@@ -250,7 +294,9 @@ var settingItems = []settingItem{
 			c.RPCServer = strings.TrimSpace(s)
 			return nil
 		}},
-	{label: "Backup nodes", help: "host:port list separated by commas, used in order when the main node fails. Empty = none.",
+	{label: "Backup nodes", level: 0,
+		about:   "Spare nodes, like backup pools in a miner, separated by commas. If the main node stops or falls out of sync, the bridge moves to the first working backup, and moves back when the main node is healthy again. Empty = no backup: if the main node fails, mining stops until it is back.",
+		matters: "Worth setting if you have a second node. Keeps you mining when the main node fails.",
 		get: func(c BridgeConfig) string {
 			if len(c.BackupNodes) == 0 {
 				return "(none)"
@@ -267,8 +313,10 @@ var settingItems = []settingItem{
 			c.BackupNodes = list
 			return nil
 		}},
-	{label: "Block wait time", help: "Ask the node for work this long after its last new-block message. Example: 100ms.",
-		get: func(c BridgeConfig) string { return c.BlockWaitTime.String() },
+	{label: "Block wait time", level: 0,
+		about:   "The Hoosat network adds about 5 blocks a second, and each time your rigs need fresh work. The node is meant to tell the bridge whenever that happens, but it misses some (about 1 in 4 when measured). So if the node has been quiet for this long, the bridge asks it for new work itself. Higher values mean rigs sometimes keep working on out-of-date work, which gives stale shares and lost blocks. 100ms is the lowest allowed.",
+		matters: "Important. Leave it at 100ms.",
+		get:     func(c BridgeConfig) string { return c.BlockWaitTime.String() },
 		set: func(c *BridgeConfig, s string) error {
 			d, err := time.ParseDuration(s)
 			if err != nil || d < minBlockWaitTime || d > 10*time.Second {
@@ -277,8 +325,10 @@ var settingItems = []settingItem{
 			c.BlockWaitTime = d
 			return nil
 		}},
-	{label: "Template cache time", help: "Share one template between miners of a wallet for this long. 0s = off. Example: 190ms.",
-		get: func(c BridgeConfig) string { return c.GbtCacheTTL.String() },
+	{label: "Template cache time", level: 0,
+		about:   "A template is the work order the bridge gets from the node and hands to a rig. With a cache, the bridge reuses one work order for all rigs on the same wallet for this long, instead of asking the node for each rig. That only helps a node serving hundreds of rigs. With blocks every fifth of a second, reused work goes out of date quickly, and the block explorer can no longer show which rig found each block. 0s = off.",
+		matters: "Leave it at 0s unless you run hundreds of rigs on one wallet.",
+		get:     func(c BridgeConfig) string { return c.GbtCacheTTL.String() },
 		set: func(c *BridgeConfig, s string) error {
 			d, err := time.ParseDuration(s)
 			if err != nil || d < 0 || d > 5*time.Second {
@@ -287,7 +337,9 @@ var settingItems = []settingItem{
 			c.GbtCacheTTL = d
 			return nil
 		}},
-	{label: "Share counts cover", help: "The acc/stale/inv column: the last 24 hours, or everything since the miner connected.",
+	{label: "Share counts cover", level: 2,
+		about:   "What the acc/stale/inv numbers in the worker table count: the last 24 hours, or everything since the rig connected.",
+		matters: "Display only. Changes nothing about mining.",
 		get: func(c BridgeConfig) string {
 			if c.RollingStats {
 				return "last 24 h"
@@ -295,17 +347,25 @@ var settingItems = []settingItem{
 			return "since connect"
 		},
 		toggle: func(c *BridgeConfig) { c.RollingStats = !c.RollingStats }},
-	{label: "Remove disconnected miners", help: "Drop a miner's row from the table when it disconnects.",
-		get:    func(c BridgeConfig) string { return onOff(c.RemoveDisconnectedFromStats) },
-		toggle: func(c *BridgeConfig) { c.RemoveDisconnectedFromStats = !c.RemoveDisconnectedFromStats }},
-	{label: "Log difficulty changes", help: "Write a log line each time auto-tune changes a miner's difficulty.",
-		get:    func(c BridgeConfig) string { return onOff(c.VarDiffStats) },
-		toggle: func(c *BridgeConfig) { c.VarDiffStats = !c.VarDiffStats }},
-	{label: "Owl when a block is found", help: "Play the owl animation. Press O on the main screen to see it.",
-		get:    func(c BridgeConfig) string { return onOff(c.BlockAnimation) },
-		toggle: func(c *BridgeConfig) { c.BlockAnimation = !c.BlockAnimation }},
-	{label: "Stratum port", restart: true, help: "Where miners connect. Takes effect after you save and restart the bridge.",
-		get: func(c BridgeConfig) string { return c.StratumPort },
+	{label: "Remove disconnected miners", level: 2,
+		about:   "On: a rig's row disappears from the table when it disconnects. Off: it stays, so you can see a rig has dropped out.",
+		matters: "Display only. Changes nothing about mining.",
+		get:     func(c BridgeConfig) string { return onOff(c.RemoveDisconnectedFromStats) },
+		toggle:  func(c *BridgeConfig) { c.RemoveDisconnectedFromStats = !c.RemoveDisconnectedFromStats }},
+	{label: "Log difficulty changes", level: 2,
+		about:   "Writes a line in the log each time auto-tune changes a rig's share difficulty. Useful for checking auto-tune; otherwise it just fills the log.",
+		matters: "Log only. Changes nothing about mining.",
+		get:     func(c BridgeConfig) string { return onOff(c.VarDiffStats) },
+		toggle:  func(c *BridgeConfig) { c.VarDiffStats = !c.VarDiffStats }},
+	{label: "Owl when a block is found", level: 2,
+		about:   "Shows the owl animation on the main screen when a block is found, at most once a minute. Press O on the main screen to see it any time.",
+		matters: "Display only. Changes nothing about mining.",
+		get:     func(c BridgeConfig) string { return onOff(c.BlockAnimation) },
+		toggle:  func(c *BridgeConfig) { c.BlockAnimation = !c.BlockAnimation }},
+	{label: "Stratum port", restart: true, level: 0,
+		about:   "The address and port your rigs connect to (in a miner: stratum+tcp://this-machine:port). :5555 means port 5555 on every network address of this machine. If you change it, every rig has to be pointed at the new port. Takes effect after you save (W) and restart the bridge.",
+		matters: "Important. Rigs can only connect here. Only change it if you also change your rigs.",
+		get:     func(c BridgeConfig) string { return c.StratumPort },
 		set: func(c *BridgeConfig, s string) error {
 			if !strings.Contains(s, ":") {
 				return fmt.Errorf("enter :port or address:port, for example :5555")
@@ -313,7 +373,9 @@ var settingItems = []settingItem{
 			c.StratumPort = strings.TrimSpace(s)
 			return nil
 		}},
-	{label: "Prometheus port", restart: true, help: "Metrics for Grafana. Empty = off. Takes effect after you save and restart.",
+	{label: "Prometheus port", restart: true, level: 2,
+		about:   "Serves the bridge's numbers for Prometheus/Grafana dashboards, for example :2114. Empty = off. Takes effect after you save (W) and restart the bridge.",
+		matters: "Only needed if you use Grafana dashboards.",
 		get: func(c BridgeConfig) string {
 			if c.PromPort == "" {
 				return "(off)"
@@ -629,7 +691,12 @@ func (t *tui) render(w, h int, now time.Time) []string {
 			}
 			lines = append(lines, line{{marker + cell(item.label, 30, false) + " ", style}, {value, "1"}, {note, "2"}})
 		}
-		lines = append(lines, rule, styled(" "+settingItems[t.sel].help, "36"), rule)
+		item := settingItems[t.sel]
+		lines = append(lines, rule, styled(" "+item.label, "1"))
+		for _, l := range wrapText(item.about, min(w-2, 100)) {
+			lines = append(lines, styled(" "+l, "36"))
+		}
+		lines = append(lines, line{{" How much it matters: ", "1"}, {item.matters, levelStyle[item.level]}}, rule)
 		lines = append(lines, styled(" nodes, in the order they are used", "1"))
 		for i, n := range t.b.api.nodes.status() {
 			state, style := "ready (synced)", "32"
