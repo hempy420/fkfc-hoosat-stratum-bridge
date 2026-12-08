@@ -63,6 +63,7 @@ This daemon is confirmed working with the miners below
 * [hoo_cpu_arm](https://htn.foztor.net/)
 * [hoodroid](https://hoodroid.htn.foztor.net/)
 * [hoominer](https://github.com/HoosatNetwork/hoominer/releases)
+* [FKFC Miner](https://github.com/hempy420/fkfc-miner-releases)
 
 
 
