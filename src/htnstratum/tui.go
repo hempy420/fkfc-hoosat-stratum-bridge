@@ -843,8 +843,12 @@ func runTUI(ctx context.Context, b *Bridge) error {
 			}
 			draw()
 		case ev := <-b.blockCh:
-			if b.Settings.Get().BlockAnimation {
-				t.view = viewMain
+			// Only on the main screen, never over a playing owl, and at most one
+			// automatic owl per owlCooldown: a fast farm finds blocks every second,
+			// and switching screens on each one made Settings and Log unusable.
+			now := time.Now()
+			if b.Settings.Get().BlockAnimation && t.view == viewMain && !t.owlActive(now) &&
+				(t.owlStart.IsZero() || now.Sub(t.owlStart) >= owlCooldown) {
 				t.startOwl(ev)
 			}
 			draw()
